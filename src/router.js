@@ -521,16 +521,26 @@ export async function handleRequest(req, res) {
 
         const isResponsesEndpoint = pathname === "/v1/responses" || responsesPath || (parsedBody.input && !parsedBody.messages);
         const targetPath = isResponsesEndpoint ? "/responses" : "/chat/completions";
-        const baseInference = (config.upstreamOpenCodeInference || "https://opencode.ai/inference/v1").replace(/\/+$/, "");
-        const fullUrl = `${baseInference}${targetPath}`;
 
-        const headers = opencodeHeaders(false);
+        const useBridge = config.opencodeBridgeUrl && config.opencodeBridgeUrl.length > 0;
+        const baseUrl = useBridge
+          ? config.opencodeBridgeUrl.replace(/\/+$/, "")
+          : (config.upstreamOpenCodeInference || "https://opencode.ai/inference/v1").replace(/\/+$/, "");
+        const fullUrl = `${baseUrl}${targetPath}`;
+
+        const headers = useBridge
+          ? { "content-type": "application/json" }
+          : opencodeHeaders(false);
         headers["content-type"] = "application/json";
+
+        const body = useBridge
+          ? JSON.stringify(parsedBody)
+          : JSON.stringify(parsedBody); // transformed body already in parsedBody via transformOpencodeBody above
 
         const upstreamResponse = await relayFetch(fullUrl, {
           method: "POST",
           headers,
-          body: JSON.stringify(parsedBody),
+          body,
           signal: AbortSignal.timeout(config.timeoutMs),
         });
 

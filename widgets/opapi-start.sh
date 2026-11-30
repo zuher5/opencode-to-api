@@ -7,7 +7,24 @@ cd /data/data/com.termux/files/home/opencode-to-api || exit 1
 # Ensure we're using the right node
 export PATH="/data/data/com.termux/files/usr/bin:$PATH"
 
+# Start opencode-free-bridge (Bun) if not already running on port 20129
+if ! curl -sf "http://127.0.0.1:20129/health" >/dev/null 2>&1; then
+    if command -v bun.real >/dev/null 2>&1; then
+        env -u LD_PRELOAD -u LD_LIBRARY_PATH nohup bun.real /data/data/com.termux/files/home/tmp/ofb/server.js > "$TMPDIR/ofb.log" 2>&1 &
+        OFB_PID=$!
+        echo $OFB_PID > "$TMPDIR/ofb.pid"
+        # Wait for bridge to be ready
+        for i in {1..20}; do
+            if curl -sf "http://127.0.0.1:20129/health" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.5
+        done
+    fi
+fi
+
 # Start server in background, capture PID
+export OPENCODE_BRIDGE_URL=http://127.0.0.1:20129/v1
 nohup node src/index.js > "$TMPDIR/opapi.log" 2>&1 &
 PID=$!
 echo $PID > "$TMPDIR/opapi.pid"
