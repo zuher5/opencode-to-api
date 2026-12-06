@@ -1,25 +1,20 @@
 #!/usr/bin/env node
 /**
- * verify.js — CLI readiness self-check for opencode-to-api.
- *
- * Checks if the local bridge is running, healthy, and able to complete
- * chat requests through the configured egress (direct, relay, or forward proxy).
- *
- * Usage:
- *   node src/verify.js          full check: tests models with real prompt
- *   node src/verify.js --quick  quick check: stops at first successful response
+ * Readiness and streamed chat self-check for opencode-to-api.
+ * node src/verify.js          probes the current routable model list
+ * node src/verify.js --quick  stops after one successful chat route
  */
-
 import http from "node:http";
+import { pathToFileURL } from "node:url";
 
 let ACTIVE_PORT = parseInt(process.env.PORT || "18080", 10);
 const RAW_HOST = process.env.HOST || "127.0.0.1";
 const HOST = RAW_HOST === "0.0.0.0" || RAW_HOST === "::" ? "127.0.0.1" : RAW_HOST;
-const API_KEY = process.env.LOCAL_API_KEY || process.env.OPENAI_API_KEY || "sk-2004";
+const API_KEY = process.env.LOCAL_API_KEY || process.env.BANSOS_API_KEY || process.env.OPENAI_API_KEY || "sk-2004";
 const QUICK = process.argv.includes("--quick");
 
 function getBaseUrl() {
-  return `http://${HOST}:${ACTIVE_PORT}`;
+  return `http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${ACTIVE_PORT}`;
 }
 
 export async function detectActivePort() {
@@ -29,12 +24,12 @@ export async function detectActivePort() {
   }
   for (let p = 18080; p <= 18100; p++) {
     try {
-      const res = await fetch(`http://${HOST}:${p}/health`, {
+      const res = await fetch(`http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${p}/health`, {
         signal: AbortSignal.timeout(600),
       });
       if (res.ok) {
         const body = await res.json().catch(() => null);
-        if (body && (body.modelsCount !== undefined || body.runtime !== undefined || body.status === "ok")) {
+        if (body?.provider === "opencode-to-api" && body.check === "liveness" && /^node\//.test(body.runtime || "")) {
           ACTIVE_PORT = p;
           return ACTIVE_PORT;
         }
@@ -45,15 +40,9 @@ export async function detectActivePort() {
 }
 
 const C = {
-  reset: "\x1b[0m",
-  dim: "\x1b[2m",
-  bold: "\x1b[1m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  red: "\x1b[31m",
-  cyan: "\x1b[36m",
+  reset: "\x1b[0m", dim: "\x1b[2m", bold: "\x1b[1m", green: "\x1b[32m",
+  yellow: "\x1b[33m", red: "\x1b[31m", cyan: "\x1b[36m",
 };
-
 const ok = (s) => `${C.green}${s}${C.reset}`;
 const warn = (s) => `${C.yellow}${s}${C.reset}`;
 const bad = (s) => `${C.red}${s}${C.reset}`;
@@ -67,16 +56,12 @@ export function assembleSse(raw) {
     if (!line.startsWith("data:")) continue;
     const chunk = line.slice(5).trim();
     if (!chunk || chunk === "[DONE]") continue;
-    let ev = null;
-    try {
-      ev = JSON.parse(chunk);
-    } catch {
-      continue;
-    }
+    let ev;
+    try { ev = JSON.parse(chunk); } catch { continue; }
     if (ev?.error) return { error: ev.error };
     const choice = ev?.choices?.[0];
     if (choice?.delta?.content) content += choice.delta.content;
-    if (choice?.delta?.reasoning_content) reasoning += choice.delta.reasoning_content;
+    reasoning += choice?.delta?.reasoning_content || choice?.delta?.reasoning || "";
     if (choice?.finish_reason) finish = choice.finish_reason;
     if (ev?.usage) usage = ev.usage;
   }
@@ -89,188 +74,146 @@ export function assembleSse(raw) {
 function request(method, path, body = null, timeoutMs = QUICK ? 25000 : 120000) {
   return new Promise((resolve) => {
     const payload = body ? JSON.stringify(body) : null;
-    const headers = {
-      Authorization: `Bearer ${API_KEY}`,
-    };
+    const headers = { Authorization: `Bearer ${API_KEY}` };
     if (payload) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = Buffer.byteLength(payload);
     }
-
-    const req = http.request(
-      {
-        host: HOST,
-        port: ACTIVE_PORT,
-        path,
-        method,
-        headers,
-      },
-      (res) => {
-        let data = "";
-        res.on("data", (c) => (data += c));
-        res.on("end", () => {
-          let parsed = null;
-          try {
-            parsed = JSON.parse(data);
-          } catch {}
-          if (!parsed && /^\s*data:/.test(data)) {
-            parsed = assembleSse(data);
-          }
-          resolve({ status: res.statusCode, headers: res.headers, body: parsed, raw: data });
-        });
-      }
-    );
-
+    const req = http.request({ host: HOST, port: ACTIVE_PORT, path, method, headers }, (res) => {
+      let data = "";
+      res.on("data", (c) => (data += c));
+      res.on("error", (err) => resolve({ status: 0, error: err.code || err.message }));
+      res.on("end", () => {
+        let parsed = null;
+        try { parsed = JSON.parse(data); } catch {}
+        if (!parsed && /^\s*data:/.test(data)) parsed = assembleSse(data);
+        resolve({ status: res.statusCode, headers: res.headers, body: parsed, raw: data });
+      });
+    });
     req.on("error", (err) => resolve({ status: 0, error: err.code || err.message }));
     req.setTimeout(timeoutMs, () => {
-      req.destroy();
       resolve({ status: 0, error: "timeout" });
+      req.destroy();
     });
     if (payload) req.write(payload);
     req.end();
   });
 }
 
-async function checkHealth() {
-  const res = await request("GET", "/health", null, 10000);
-  if (res.status !== 200 || !res.body) {
-    return { ok: false, detail: res.error || `HTTP ${res.status}` };
-  }
-  return {
-    ok: true,
-    version: res.body.version,
-    runtime: res.body.runtime || null,
-    models: res.body.models ?? res.body.modelsCount,
-    relay: res.body.relay || null,
-    proxy: res.body.proxy || null,
-  };
+// Keep discovery order for ties; prefer evidence of success, then big-pickle.
+export function orderModels(models) {
+  const verified = (m) => (m.status || m.availability) ? (m.status || m.availability) === "verified" : Boolean(m.last_success_at);
+  const timestamp = (value) => typeof value === "number" && Number.isFinite(value) ? value : (Date.parse(value) || 0);
+  const preferred = (m) => m.id.split("/").pop() === "big-pickle";
+  const seen = new Set();
+  return models.filter((m) => {
+    if (!m || typeof m.id !== "string" || !m.id || seen.has(m.id)) return false;
+    seen.add(m.id);
+    return true;
+  }).sort((a, b) => Number(verified(b)) - Number(verified(a)) ||
+    Number(preferred(b)) - Number(preferred(a)) ||
+    timestamp(b.last_success_at) - timestamp(a.last_success_at));
 }
 
-async function listModels() {
-  const res = await request("GET", "/v1/models", null, 15000);
-  if (res.status !== 200 || !res.body?.data) return [];
-  return res.body.data.map((m) => m.id);
-}
-
-async function probe(model) {
+async function probe(model, send, quick) {
   const started = Date.now();
-  const res = await request("POST", "/v1/chat/completions", {
+  const res = await send("POST", "/v1/chat/completions", {
     model,
-    messages: [
-      {
-        role: "user",
-        content: QUICK ? "Say OK" : "Write a Python function `add(a,b)` that returns their sum. Output code only.",
-      },
-    ],
-    max_tokens: QUICK ? 100 : 1024,
+    messages: [{ role: "user", content: quick ? "Say OK" : "Write a Python function `add(a,b)` that returns their sum. Output code only." }],
+    max_tokens: quick ? 100 : 1024,
     stream: true,
-  });
+  }, quick ? 25000 : 120000);
   const ms = Date.now() - started;
-
-  if (res.status === 429) return { state: "ratelimited", ms };
-  if (res.status === 403) {
-    const msg = String(res.body?.error?.message || res.error || "");
-    return { state: "gate-closed", ms, detail: msg.slice(0, 90) };
-  }
-  if (res.status !== 200) {
-    const msg = res.body?.error?.message || res.error || `HTTP ${res.status}`;
-    return { state: "failed", ms, detail: msg.slice(0, 70) };
-  }
+  const error = res.body?.error;
+  const code = String(error?.code || error?.type || "");
+  const detail = String(error?.message || res.error || `HTTP ${res.status}`).slice(0, 120);
+  if (res.status === 429 || /rate.?limit|quota_exhausted/.test(code)) return { state: "ratelimited", ms, detail };
+  if (res.status === 403 || /egress|ip.?flagged|ip.?blocked|gate.?closed/.test(code)) return { state: "egress-rejected", ms, detail };
+  if (res.status !== 200 || error) return { state: "failed", ms, detail };
 
   const message = res.body?.choices?.[0]?.message;
-  const content = (message?.content || "").trim();
+  const content = typeof message?.content === "string" ? message.content.trim() : "";
   const reasoning = (message?.reasoning_content || "").trim();
-
-  if (!content && reasoning) {
-    return { state: "thinking-only", ms, detail: `${reasoning.length} chars of reasoning, no answer` };
-  }
-  if (!content) return { state: "empty", ms };
+  if (!content && reasoning) return { state: "thinking-only", ms, detail: `${reasoning.length} chars of reasoning, no answer` };
+  if (!content) return { state: "empty", ms, detail: "No answer content" };
   return { state: "ok", ms, chars: content.length, outTokens: res.body?.usage?.completion_tokens };
 }
 
-export async function runVerify() {
-  await detectActivePort();
+// Injectable I/O keeps regression checks local and avoids real model requests.
+export async function runVerify({ quick = QUICK, send = request, detectPort = detectActivePort, log = console.log } = {}) {
+  await detectPort();
   const base = getBaseUrl();
-  console.log(`\n${C.bold}opencode-to-api — readiness self-check${C.reset}`);
-  console.log(`${C.dim}${base}${C.reset}\n`);
+  log(`\n${C.bold}opencode-to-api — readiness self-check${C.reset}`);
+  log(`${C.dim}${base}${C.reset}\n`);
 
-  const health = await checkHealth();
-  if (!health.ok) {
-    console.log(`  ${bad("FAIL")} bridge not reachable at ${base}: ${health.detail}`);
-    console.log(`\n  Start it first:  ${C.cyan}npm start${C.reset}\n`);
+  const readiness = await send("GET", "/health/ready", null, 10000);
+  if (readiness.status !== 200 || readiness.body?.status !== "ready" || readiness.body?.dependencies?.opencode?.ready !== true) {
+    const detail = readiness.error || readiness.body?.status || `HTTP ${readiness.status}`;
+    log(`  ${bad("FAIL")} bridge is not ready: ${detail}`);
+    log("  Check the local bridge and OpenCode dependency before retrying. No chat probes were sent.\n");
     return 1;
   }
+  log(`  ${ok("OK")} bridge ready; OpenCode dependency ready`);
 
-  console.log(`  ${ok("OK")}  bridge v${health.version} (${health.runtime}), ${health.models} models available`);
-
-  if (health.relay?.enabled && health.relay?.url) {
-    console.log(`  ${C.dim}egress: serverless relay (${health.relay.url})${C.reset}`);
-  } else if (health.proxy?.enabled && health.proxy?.url) {
-    console.log(`  ${C.dim}egress: forward proxy (${health.proxy.url})${C.reset}`);
-  } else {
-    console.log(`  ${C.dim}egress: direct (local machine IP)${C.reset}`);
-  }
-  console.log("");
-
-  const models = await listModels();
-  if (models.length === 0) {
-    console.log(`  ${warn("WARN")} no models listed at /v1/models`);
+  const listed = await send("GET", "/v1/models", null, 15000);
+  if (listed.status !== 200 || !Array.isArray(listed.body?.data)) {
+    const detail = listed.status === 401 ? "API key rejected; set LOCAL_API_KEY" : listed.error || `HTTP ${listed.status}`;
+    log(`  ${bad("FAIL")} cannot list routable models: ${detail}\n`);
     return 1;
   }
-
-  const toProbe = QUICK ? models.slice(0, 3) : models;
-  console.log(
-    `  Probing ${toProbe.length}${QUICK && models.length > toProbe.length ? " of " + models.length : ""} models${
-      QUICK ? " (quick — stops at the first success)" : ""
-    }...\n`
-  );
+  const models = orderModels(listed.body.data);
+  if (!models.length) {
+    log(`  ${warn("WARN")} no routable models listed at /v1/models\n`);
+    return 1;
+  }
+  log(`  Probing up to ${models.length} streamed chat routes${quick ? " (quick: stop after one success)" : ""}...\n`);
 
   const results = [];
-  for (const model of toProbe) {
-    const r = await probe(model);
-    results.push({ model, ...r });
-    const time = `${(r.ms / 1000).toFixed(1)}s`.padStart(6);
-    if (r.state === "ok") {
-      console.log(`  ${ok("OK")}   ${model.padEnd(38)} ${time}  ${C.dim}${r.chars} chars, ${r.outTokens ?? "?"} tokens${C.reset}`);
-      if (QUICK) break;
-    } else if (r.state === "ratelimited") {
-      console.log(`  ${warn("BUSY")} ${model.padEnd(38)} ${time}  ${C.dim}upstream rate limit, cooldown active${C.reset}`);
-      if (QUICK) break;
-    } else if (r.state === "gate-closed") {
-      console.log(`  ${warn("GATE")} ${model.padEnd(38)} ${time}  ${C.dim}${r.detail || "IP flagged / allowance spent"}${C.reset}`);
-      if (QUICK) break;
-    } else if (r.state === "thinking-only") {
-      console.log(`  ${bad("THINK")} ${model.padEnd(38)} ${time}  ${C.dim}${r.detail}${C.reset}`);
-    } else if (r.state === "empty") {
-      console.log(`  ${bad("EMPTY")} ${model.padEnd(38)} ${time}`);
+  let stopped = false;
+  for (const { id: model } of models) {
+    const result = await probe(model, send, quick);
+    results.push({ model, ...result });
+    const time = `${(result.ms / 1000).toFixed(1)}s`.padStart(6);
+    if (result.state === "ok") {
+      log(`  ${ok("OK")}   ${model.padEnd(38)} ${time}  ${C.dim}${result.chars} chars, ${result.outTokens ?? "?"} tokens${C.reset}`);
+      if (quick) break;
     } else {
-      console.log(`  ${bad("FAIL")} ${model.padEnd(38)} ${time}  ${C.dim}${r.detail}${C.reset}`);
+      log(`  ${result.state === "ratelimited" || result.state === "egress-rejected" ? warn("BLOCKED") : bad("FAIL")} ${model.padEnd(38)} ${time}  ${result.detail}`);
+      if (result.state === "ratelimited" || result.state === "egress-rejected") {
+        stopped = true;
+        log("  Stopping further probes after upstream rate limiting or egress rejection.");
+        break;
+      }
     }
   }
 
-  const counts = results.reduce((acc, r) => ((acc[r.state] = (acc[r.state] || 0) + 1), acc), {});
-  const usable = counts.ok || 0;
-  const blocked = (counts["gate-closed"] || 0) + (counts.ratelimited || 0);
-  const broken = (counts["thinking-only"] || 0) + (counts.empty || 0) + (counts.failed || 0);
-
-  console.log(`\n${C.bold}Summary${C.reset}`);
-  console.log(`  ${ok(String(usable))} usable, ${blocked} blocked by upstream, ${broken} broken`);
-
-  if (usable > 0) {
-    console.log(`\n  ${ok("Bridge is working.")} Point your OpenAI client at ${C.cyan}${base}/v1${C.reset}\n`);
+  const passed = results.filter((r) => r.state === "ok");
+  const failures = results.filter((r) => r.state !== "ok");
+  const blocked = failures.filter((r) => r.state === "ratelimited" || r.state === "egress-rejected");
+  const untested = models.length - results.length;
+  log(`\n${C.bold}Summary${C.reset}`);
+  log(`  ${passed.length} passed, ${failures.length - blocked.length} failed, ${blocked.length} blocked, ${untested} untested (${results.length}/${models.length} routes tested).`);
+  if (failures.length) {
+    log(`  ${warn("Partial failures:")} ${failures.map((r) => `${r.model} (${r.state}: ${r.detail})`).join("; ")}`);
+  }
+  if (passed.length) {
+    if (quick) log(`\n  ${ok("Quick success: one chat route passed.")} This does not verify all models.`);
+    else if (failures.length || untested) log(`\n  ${warn("Partial success:")} ${passed.length} chat route(s) passed; the full catalog was not verified.`);
+    else log(`\n  ${ok("All listed chat routes passed.")}`);
+    log(`  OpenAI client base URL: ${C.cyan}${base}/v1${C.reset}\n`);
     return 0;
   }
-
-  if (blocked > 0 && broken === 0) {
-    console.log(`\n  ${warn("Bridge is healthy, but upstream refused this egress IP.")}`);
-    console.log(`  ${C.dim}Deploy a Cloudflare/Vercel relay in Web GUI or set UPSTREAM_PROXY_URL.${C.reset}\n`);
+  if (stopped) {
+    log(`\n  ${warn("No chat route passed before upstream rejection.")} Retry after resolving the limit or egress issue.\n`);
     return 2;
   }
-
-  console.log(`\n  ${bad("No model answered.")} Check bridge logs for details.\n`);
+  log(`\n  ${bad("No chat route answered.")} Check bridge logs for details.\n`);
   return 1;
 }
 
-if (process.argv[1] && process.argv[1].endsWith("verify.js")) {
-  runVerify().then((code) => process.exit(code));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runVerify().then((code) => { process.exitCode = code; }).catch((err) => {
+    console.error(`Verification failed: ${err.message}`);
+    process.exitCode = 1;
+  });
 }

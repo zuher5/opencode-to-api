@@ -1,609 +1,173 @@
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { config } from "./config.js";
-import { log } from "./utils/logger.js";
-import { sendJsonError } from "./utils/errors.js";
-import { validateLocalAuth, getLocalApiKey } from "./auth/local-auth.js";
-import { getAliveCatalog, findModel } from "./catalog/discovery.js";
-import { KILO_MODEL_IDS } from "./catalog/definitions.js";
-import { effectiveMaxTokens } from "./catalog/token-budget.js";
-import { transformOpencodeBody, opencodeHeaders, restoreToolAliases, burnSessionId } from "./adapters/opencode-zen.js";
-import { kiloHeaders } from "./adapters/kilo.js";
-import { checkRateLimit } from "./proxy/rate-limit.js";
-import {
-  upstreamHealth,
-  recordUpstreamFailure,
-  describeCooldown,
-} from "./proxy/upstream-health.js";
-import {
-  relayFetch,
-  responseVia,
-  getRelayStats,
-  getRelayDetails,
-  addRelay,
-  removeRelay,
-  setActiveRelay,
-  setRelayEnabled,
-} from "./proxy/relay.js";
-import { getProxyDetails, setProxyConfig } from "./proxy/forward-proxy.js";
-import { deployVercelRelay, deployCloudflareRelay } from "./proxy/relay-deploy.js";
-import { pipeUpstreamStream, aggregateStreamToResponse } from "./proxy/stream.js";
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { config } from './config.js';
+import { sendJsonError } from './utils/errors.js';
+import { validateLocalAuth } from './auth/local-auth.js';
+import { getAliveCatalog, findModel, getRegistrySnapshot, refreshCatalogCache } from './catalog/discovery.js';
+import { handleChat, readJsonBody } from './chat.js';
+import { getReadiness } from './health.js';
+import { upstreamHealth } from './proxy/upstream-health.js';
+import { getRelayDetails, addRelay, removeRelay, setActiveRelay, setRelayEnabled } from './proxy/relay.js';
+import { getProxyDetails, setProxyConfig } from './proxy/forward-proxy.js';
+import { deployVercelRelay, deployCloudflareRelay } from './proxy/relay-deploy.js';
 
-const ALLOWED_METHODS = new Set(["GET", "POST", "OPTIONS", "HEAD"]);
-const PATH_TRAVERSAL_PATTERN = /\.\./;
+const webDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
+const methods = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
+let cachedHtml;
 
-let cachedHtml = null;
-let cachedHtmlPath = null;
-
-function getWebHtml() {
-  if (cachedHtml && !config.debug) return cachedHtml;
-  if (!cachedHtmlPath) {
-    cachedHtmlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "index.html");
-  }
-  cachedHtml = fs.readFileSync(cachedHtmlPath, "utf8");
-  return cachedHtml;
-}
-
-function getClientIP(req) {
-  const addr = req.socket?.remoteAddress;
-  if (!addr) return "127.0.0.1";
-  return addr.startsWith("::ffff:") ? addr.slice(7) : addr;
-}
-
-async function readBody(req, maxBytes = 10 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > maxBytes) {
-        reject(new Error("Request body too large"));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+function sendJson(res, status, value, cors = false) {
+  const body = JSON.stringify(value);
+  res.writeHead(status, {
+    'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store',
+    ...(cors ? { 'access-control-allow-origin': '*' } : {}),
   });
+  return res.end(body);
+}
+
+function adminRequestError(req) {
+  try {
+    const host = new URL(`http://${req.headers.host}`).hostname.toLowerCase();
+    const allowed = new Set(['localhost', '127.0.0.1', '[::1]', config.host.toLowerCase(), ...config.adminAllowedHosts]);
+    if (!allowed.has(host)) return 'Admin Host is not allowed';
+    const origin = req.headers.origin;
+    if (origin && new URL(origin).origin !== `${req.socket?.encrypted ? 'https' : 'http'}://${req.headers.host}`) return 'Admin requests must use the same origin';
+    if (req.headers['sec-fetch-site'] === 'cross-site') return 'Cross-site admin requests are forbidden';
+    if (req.method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return 'Admin writes require Content-Type: application/json';
+  } catch { return 'Invalid admin Host or Origin'; }
+  return null;
+}
+
+function publicRelayDetails() {
+  const details = getRelayDetails();
+  const cleanUrl = value => {
+    try { const url = new URL(value); url.username = ''; url.password = ''; url.search = ''; url.hash = ''; return url.href.replace(/\/$/, ''); }
+    catch { return ''; }
+  };
+  return { ...details, url: cleanUrl(details.url), relays: details.relays.map(({ auth, ...relay }) => ({ ...relay, url: cleanUrl(relay.url), authConfigured: Boolean(auth) })) };
+}
+
+function modelJson(model) {
+  return {
+    id: model.id, object: 'model', created: 1700000000,
+    owned_by: model.source === 'kilo' ? 'kilocode' : 'opencode',
+    context_window: model.contextWindow, max_tokens: model.maxTokens, reasoning: model.reasoning,
+    input: model.input, tools: model.tools, protocols: model.protocols,
+    availability: model.status, status: model.status,
+    last_success_at: model.lastSuccessAt, last_failure_at: model.lastFailureAt,
+  };
+}
+
+async function adminRoute(pathname, req, res) {
+  const method = req.method;
+  if (method === 'GET' && pathname === '/api/info') return sendJson(res, 200, {
+    status: 'ok', uptime: process.uptime(), modelsCount: getAliveCatalog().length,
+    catalog: getRegistrySnapshot(), relay: publicRelayDetails(), cooldowns: upstreamHealth.snapshot(),
+  });
+  if (method === 'GET' && pathname === '/api/catalog') return sendJson(res, 200, getRegistrySnapshot());
+  if (method === 'GET' && pathname === '/api/relay') return sendJson(res, 200, publicRelayDetails());
+  if (method === 'GET' && pathname === '/api/proxy') return sendJson(res, 200, getProxyDetails());
+  if (method !== 'POST') return sendJsonError(res, 404, 'Admin endpoint not found', 'invalid_request_error');
+  let body;
+  try { body = await readJsonBody(req); }
+  catch (err) { return sendJsonError(res, err.status || 400, err.message, 'invalid_request_error'); }
+  try {
+    if (pathname === '/api/catalog/refresh') {
+      await refreshCatalogCache();
+      return sendJson(res, 200, getRegistrySnapshot());
+    }
+    if (pathname === '/api/proxy') return sendJson(res, 200, setProxyConfig(body));
+    if (pathname !== '/api/relay') return sendJsonError(res, 404, 'Admin endpoint not found', 'invalid_request_error');
+    switch (body.action) {
+      case 'toggle': setRelayEnabled(body.enabled); break;
+      case 'add': addRelay(body.url, body.label, body.auth); break;
+      case 'use': setActiveRelay(body.url); break;
+      case 'remove': removeRelay(body.url); break;
+      case 'deploy-vercel': {
+        if (typeof body.token !== 'string' || !body.token.trim()) throw new Error('Missing Vercel token');
+        const name = body.name || 'opencode-relay';
+        const url = await deployVercelRelay(body.token.trim(), name);
+        addRelay(url, `Vercel: ${name}`);
+        setRelayEnabled(true);
+        break;
+      }
+      case 'deploy-cloudflare': {
+        if (typeof body.token !== 'string' || !body.token.trim()) throw new Error('Missing Cloudflare token');
+        const name = body.name || 'opencode-relay';
+        const deployed = await deployCloudflareRelay(body.token.trim(), name);
+        addRelay(deployed.url, `Cloudflare: ${name}`, deployed.auth);
+        setRelayEnabled(true);
+        break;
+      }
+      default: throw new Error('Unknown relay action');
+    }
+    return sendJson(res, 200, publicRelayDetails());
+  } catch (err) { return sendJsonError(res, 400, err.message, 'invalid_request_error'); }
 }
 
 export async function handleRequest(req, res) {
-  const method = req.method ?? "GET";
-  if (!ALLOWED_METHODS.has(method)) {
-    return sendJsonError(res, 405, "Method not allowed", "invalid_request_error");
-  }
-
-  // CORS Preflight
-  if (method === "OPTIONS") {
+  const method = req.method || 'GET';
+  if (!methods.has(method)) return sendJsonError(res, 405, 'Method not allowed', 'invalid_request_error');
+  const rawUrl = req.url || '/';
+  if (rawUrl.includes('..')) return sendJsonError(res, 403, 'Forbidden path', 'invalid_request_error');
+  const pathname = new URL(rawUrl, 'http://localhost').pathname.replace(/\/+$/, '') || '/';
+  res.setHeader('x-content-type-options', 'nosniff');
+  if (method === 'OPTIONS') {
+    if (pathname.startsWith('/api/')) {
+      const denied = adminRequestError({ ...req, method: 'OPTIONS' });
+      if (denied) return sendJsonError(res, 403, denied, 'invalid_request_error', 'admin_origin_forbidden');
+    }
     res.writeHead(204, {
-      "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, POST, OPTIONS, HEAD",
-      "access-control-allow-headers": "Content-Type, Authorization, x-api-key",
-      "access-control-max-age": "86400",
+      'access-control-allow-origin': pathname.startsWith('/api/') ? (req.headers.origin || `http://${req.headers.host}`) : '*',
+      'access-control-allow-methods': 'GET, POST, OPTIONS, HEAD',
+      'access-control-allow-headers': 'Content-Type, Authorization, x-api-key', 'access-control-max-age': '86400',
     });
     return res.end();
   }
-
-  const rawUrl = req.url || "/";
-  if (PATH_TRAVERSAL_PATTERN.test(rawUrl)) {
-    return sendJsonError(res, 403, "Forbidden path", "invalid_request_error");
+  if (method === 'GET' && ['/health/ready', '/v1/health/ready'].includes(pathname)) {
+    const readiness = await getReadiness();
+    return sendJson(res, readiness.status === 'ready' ? 200 : 503, readiness);
   }
-
-  const parsedUrl = new URL(rawUrl, `http://127.0.0.1:${config.port}`);
-  const pathname = parsedUrl.pathname.replace(/\/+$/, "") || "/";
-
-  // Public Health Checks
-  if (pathname === "/health" || pathname === "/v1/health") {
-    const alive = getAliveCatalog();
-    const stats = getRelayStats();
-    const proxy = getProxyDetails();
-    const body = JSON.stringify({
-      status: "ok",
-      version: config.version || "1.6.0",
-      runtime: `node/${process.version}`,
-      uptime: process.uptime(),
-      models: alive.length,
-      modelsCount: alive.length,
-      relay: {
-        enabled: stats.enabled,
-        active: stats.url || "direct",
-        hits: stats.hits,
-      },
-      proxy,
-      cooldowns: upstreamHealth.snapshot(),
-    });
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "access-control-allow-origin": "*",
-      "content-length": Buffer.byteLength(body),
-    });
-    return res.end(body);
+  if (['/health', '/v1/health', '/health/live', '/v1/health/live'].includes(pathname) && ['GET', 'HEAD'].includes(method)) {
+    return sendJson(res, 200, { status: 'ok', provider: 'opencode-to-api', pid: process.pid, check: 'liveness', readiness: '/health/ready', version: config.version,
+      runtime: `node/${process.version}`, uptime: process.uptime(), modelsCount: getAliveCatalog().length });
   }
-
-  // Web GUI HTML Page
-  if (method === "GET" && (pathname === "/" || pathname === "/gui")) {
+  if (method === 'GET' && ['/', '/gui', '/manifest.json', '/sw.js'].includes(pathname)) {
+    const assets = {
+      '/': ['index.html', 'text/html; charset=utf-8'], '/gui': ['index.html', 'text/html; charset=utf-8'],
+      '/manifest.json': ['manifest.json', 'application/manifest+json'], '/sw.js': ['sw.js', 'application/javascript'],
+    };
+    const [file, type] = assets[pathname];
     try {
-      const html = getWebHtml();
-      res.writeHead(200, {
-        "content-type": "text/html; charset=utf-8",
-        "content-length": Buffer.byteLength(html),
-      });
-      return res.end(html);
-    } catch (err) {
-      return sendJsonError(res, 500, "Web GUI HTML file missing", "api_error");
-    }
+      const body = file === 'index.html' ? (cachedHtml && !config.debug ? cachedHtml : (cachedHtml = fs.readFileSync(path.join(webDir, file), 'utf8'))) : fs.readFileSync(path.join(webDir, file), 'utf8');
+      res.writeHead(200, { 'content-type': type, 'content-length': Buffer.byteLength(body), 'cache-control': 'no-cache', ...(file === 'sw.js' ? { 'service-worker-allowed': '/' } : {}) });
+      return res.end(body);
+    } catch { return sendJsonError(res, 404, 'Web asset not found', 'not_found'); }
   }
-
-  // PWA Manifest
-  if (method === "GET" && pathname === "/manifest.json") {
-    try {
-      const manifest = fs.readFileSync(path.join(config.webDir || __dirname, "../web/manifest.json"), "utf8");
-      res.writeHead(200, {
-        "content-type": "application/manifest+json",
-        "content-length": Buffer.byteLength(manifest),
-        "cache-control": "public, max-age=86400",
-      });
-      return res.end(manifest);
-    } catch {
-      return sendJsonError(res, 404, "Manifest not found", "not_found");
-    }
+  if (pathname.startsWith('/api/') || pathname === '/v1' || pathname.startsWith('/v1/')) {
+    const auth = validateLocalAuth(req);
+    if (!auth.valid) return sendJsonError(res, 401, auth.message, 'authentication_error', 'invalid_api_key');
   }
-
-  // Service Worker
-  if (method === "GET" && pathname === "/sw.js") {
-    try {
-      const sw = fs.readFileSync(path.join(config.webDir || __dirname, "../web/sw.js"), "utf8");
-      res.writeHead(200, {
-        "content-type": "application/javascript",
-        "content-length": Buffer.byteLength(sw),
-        "cache-control": "public, max-age=0, must-revalidate",
-        "service-worker-allowed": "/",
-      });
-      return res.end(sw);
-    } catch {
-      return sendJsonError(res, 404, "Service worker not found", "not_found");
-    }
+  if (pathname.startsWith('/api/')) {
+    const denied = adminRequestError(req);
+    if (denied) return sendJsonError(res, 403, denied, 'invalid_request_error', 'admin_origin_forbidden');
+    res.setHeader('cache-control', 'no-store');
+    return adminRoute(pathname, req, res);
   }
-
-  // GET /api/info
-  if (method === "GET" && pathname === "/api/info") {
-    const alive = getAliveCatalog();
-    const stats = getRelayStats();
-    const body = JSON.stringify({
-      status: "ok",
-      uptime: process.uptime(),
-      apiKey: getLocalApiKey(),
-      modelsCount: alive.length,
-      relay: stats,
-      cooldowns: upstreamHealth.snapshot(),
-    });
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "access-control-allow-origin": "*",
-      "content-length": Buffer.byteLength(body),
-    });
-    return res.end(body);
+  if (method === 'GET' && pathname === '/v1/status') return sendJson(res, 200, {
+    status: 'active', models: getAliveCatalog().map(m => ({ ...modelJson(m), name: m.name, source: m.source })),
+    relay: publicRelayDetails(), proxy: getProxyDetails(), catalog: getRegistrySnapshot(),
+  }, true);
+  if (method === 'GET' && pathname === '/v1/models') return sendJson(res, 200, { object: 'list', data: getAliveCatalog().map(modelJson) }, true);
+  if (method === 'GET' && pathname.startsWith('/v1/models/')) {
+    let id;
+    try { id = decodeURIComponent(pathname.slice('/v1/models/'.length)); }
+    catch { return sendJsonError(res, 400, 'Invalid model ID encoding', 'invalid_request_error'); }
+    const model = findModel(id);
+    return model ? sendJson(res, 200, modelJson(model), true) : sendJsonError(res, 404, `Model '${id}' not found`, 'invalid_request_error', 'model_not_found');
   }
-
-  // GET /api/relay
-  if (method === "GET" && pathname === "/api/relay") {
-    const details = getRelayDetails();
-    const body = JSON.stringify(details);
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "access-control-allow-origin": "*",
-      "content-length": Buffer.byteLength(body),
-    });
-    return res.end(body);
-  }
-
-  // POST /api/relay
-  if (method === "POST" && pathname === "/api/relay") {
-    let rawBody;
-    try {
-      rawBody = await readBody(req);
-    } catch (err) {
-      return sendJsonError(res, 413, err.message, "invalid_request_error");
-    }
-    let body;
-    try {
-      body = JSON.parse(rawBody.toString("utf8"));
-    } catch {
-      return sendJsonError(res, 400, "Malformed JSON", "invalid_request_error");
-    }
-
-    try {
-      let result;
-      switch (body.action) {
-        case "toggle":
-          result = setRelayEnabled(body.enabled);
-          break;
-        case "add":
-          result = addRelay(body.url, body.label, body.auth);
-          break;
-        case "deploy-vercel": {
-          if (!body.token || typeof body.token !== "string") {
-            return sendJsonError(res, 400, "Missing required 'token' parameter for Vercel deploy", "invalid_request_error");
-          }
-          const name = body.name || "opencode-relay";
-          const deployedUrl = await deployVercelRelay(body.token.trim(), name);
-          result = addRelay(deployedUrl, `Vercel: ${name}`);
-          setRelayEnabled(true);
-          break;
-        }
-        case "deploy-cloudflare": {
-          if (!body.token || typeof body.token !== "string") {
-            return sendJsonError(res, 400, "Missing required 'token' parameter for Cloudflare deploy", "invalid_request_error");
-          }
-          const name = body.name || "opencode-relay";
-          const deployed = await deployCloudflareRelay(body.token.trim(), name);
-          result = addRelay(deployed.url, `Cloudflare: ${name}`, deployed.auth);
-          setRelayEnabled(true);
-          break;
-        }
-        case "use":
-          result = setActiveRelay(body.url);
-          break;
-        case "remove":
-          result = removeRelay(body.url);
-          break;
-        default:
-          return sendJsonError(res, 400, "Unknown relay action. Allowed: toggle, add, use, remove, deploy-vercel, deploy-cloudflare", "invalid_request_error");
-      }
-      const resJson = JSON.stringify(result);
-      res.writeHead(200, {
-        "content-type": "application/json",
-        "access-control-allow-origin": "*",
-        "content-length": Buffer.byteLength(resJson),
-      });
-      return res.end(resJson);
-    } catch (err) {
-      return sendJsonError(res, 400, err.message, "invalid_request_error");
-    }
-  }
-
-  // GET /api/proxy
-  if (method === "GET" && pathname === "/api/proxy") {
-    const details = getProxyDetails();
-    const resJson = JSON.stringify(details);
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "access-control-allow-origin": "*",
-      "content-length": Buffer.byteLength(resJson),
-    });
-    return res.end(resJson);
-  }
-
-  // POST /api/proxy
-  if (method === "POST" && pathname === "/api/proxy") {
-    try {
-      const raw = await readBody(req);
-      const body = JSON.parse(raw);
-      const result = setProxyConfig(body);
-      const resJson = JSON.stringify(result);
-      res.writeHead(200, {
-        "content-type": "application/json",
-        "access-control-allow-origin": "*",
-        "content-length": Buffer.byteLength(resJson),
-      });
-      return res.end(resJson);
-    } catch (err) {
-      return sendJsonError(res, 400, err.message, "invalid_request_error");
-    }
-  }
-
-  // Authentication check for /v1/* endpoints
-  if (pathname.startsWith("/v1")) {
-    const authResult = validateLocalAuth(req);
-    if (!authResult.valid) {
-      return sendJsonError(res, 401, authResult.message, "authentication_error", "invalid_api_key");
-    }
-  }
-
-  // GET /v1/status
-  if (method === "GET" && pathname === "/v1/status") {
-    const alive = getAliveCatalog();
-    const stats = getRelayStats();
-    const proxy = getProxyDetails();
-    const body = JSON.stringify({
-      status: "active",
-      models: alive.map((m) => ({ id: m.id, name: m.name, source: m.source })),
-      relay: stats,
-      proxy,
-    });
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "access-control-allow-origin": "*",
-      "content-length": Buffer.byteLength(body),
-    });
-    return res.end(body);
-  }
-
-  // GET /v1/models
-  if (method === "GET" && pathname === "/v1/models") {
-    const alive = getAliveCatalog();
-    const body = JSON.stringify({
-      object: "list",
-      data: alive.map((m) => ({
-        id: m.id,
-        object: "model",
-        created: 1700000000,
-        owned_by: m.source === "kilo" ? "kilocode" : "opencode",
-        permission: [],
-        context_window: m.contextWindow,
-        max_tokens: m.maxTokens,
-        reasoning: m.reasoning,
-      })),
-    });
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "access-control-allow-origin": "*",
-      "content-length": Buffer.byteLength(body),
-    });
-    return res.end(body);
-  }
-
-  // GET /v1/models/:model
-  if (method === "GET" && pathname.startsWith("/v1/models/")) {
-    const modelId = decodeURIComponent(pathname.slice("/v1/models/".length));
-    const model = findModel(modelId);
-    if (!model) {
-      return sendJsonError(res, 404, `Model '${modelId}' not found`, "invalid_request_error", "model_not_found");
-    }
-    const body = JSON.stringify({
-      id: model.id,
-      object: "model",
-      created: 1700000000,
-      owned_by: model.source === "kilo" ? "kilocode" : "opencode",
-      context_window: model.contextWindow,
-      max_tokens: model.maxTokens,
-      reasoning: model.reasoning,
-    });
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "access-control-allow-origin": "*",
-      "content-length": Buffer.byteLength(body),
-    });
-    return res.end(body);
-  }
-
-  // POST /v1/chat/completions or POST /v1/responses
-  if (method === "POST" && (pathname === "/v1/chat/completions" || pathname === "/v1/responses")) {
-    let rawBody;
-    try {
-      rawBody = await readBody(req);
-    } catch (err) {
-      return sendJsonError(res, 413, err.message, "invalid_request_error");
-    }
-
-    let parsedBody;
-    try {
-      parsedBody = JSON.parse(rawBody.toString("utf8"));
-    } catch {
-      return sendJsonError(res, 400, "Malformed JSON request body", "invalid_request_error");
-    }
-
-    const requestedModel = parsedBody?.model;
-    if (!requestedModel || typeof requestedModel !== "string") {
-      return sendJsonError(res, 400, "Missing required 'model' parameter", "invalid_request_error");
-    }
-
-    const clientIP = getClientIP(req);
-    const isKilo = KILO_MODEL_IDS.has(requestedModel) || findModel(requestedModel)?.source === "kilo";
-    const upstream = isKilo ? "kilo" : "opencode";
-
-    // Rate Limit Check
-    const rateCheck = checkRateLimit(clientIP, upstream);
-    if (!rateCheck.allowed) {
-      log("warn", "Rate limit exceeded", { ip: clientIP, upstream });
-      const resetSec = Math.max(1, Math.ceil((rateCheck.resetAt - Date.now()) / 1000));
-      res.setHeader("Retry-After", String(resetSec));
-      return sendJsonError(res, 429, `${upstream} rate limit exceeded. Try again in ${resetSec}s`, "rate_limit_error", "rate_limit_exceeded");
-    }
-
-    // Reactive upstream cooldown gate (v0.7.1 triage). Fail fast locally
-    // instead of replaying a refusal the upstream already told us about.
-    upstreamHealth.prune();
-    const activeCooldown = upstreamHealth.cooldown(upstream, requestedModel);
-    if (activeCooldown) {
-      const retrySec = Math.max(1, Math.ceil((activeCooldown.until - Date.now()) / 1000));
-      const reason = describeCooldown(activeCooldown);
-      log("warn", "Upstream cooldown active, failing fast", {
-        upstream,
-        model: requestedModel,
-        kind: activeCooldown.kind,
-        retrySec,
-      });
-      res.setHeader("Retry-After", String(retrySec));
-      return sendJsonError(
-        res,
-        activeCooldown.kind === "ip-flagged" ? 503 : 429,
-        reason,
-        "rate_limit_error",
-        activeCooldown.kind === "ip-flagged" ? "egress_ip_flagged" : "quota_exhausted",
-      );
-    }
-
-    const clientWantsStream = parsedBody.stream === true;
-
-    try {
-      if (isKilo) {
-        // KiloCode Gateway
-        const targetUrl = config.kiloChatUrl;
-        const upstreamResponse = await relayFetch(targetUrl, {
-          method: "POST",
-          headers: kiloHeaders(),
-          body: JSON.stringify(parsedBody),
-          signal: AbortSignal.timeout(config.timeoutMs),
-        });
-
-        if (!upstreamResponse.ok) {
-          const errText = await upstreamResponse.text().catch(() => "Unknown upstream error");
-          const via = responseVia.get(upstreamResponse) ?? "direct";
-          const triage = recordUpstreamFailure({
-            upstream,
-            model: requestedModel,
-            status: upstreamResponse.status,
-            body: errText,
-            retryAfter: upstreamResponse.headers.get("retry-after"),
-            relayActive: via !== "direct",
-          });
-          if (triage.cooldownMs > 0) {
-            log("warn", "Upstream triaged, cooling down", {
-              upstream,
-              model: requestedModel,
-              kind: triage.kind,
-              cooldownMs: triage.cooldownMs,
-            });
-            res.setHeader("Retry-After", String(Math.ceil(triage.cooldownMs / 1000)));
-          }
-          return sendJsonError(res, upstreamResponse.status, `Kilo upstream error: ${errText}`, "api_error");
-        }
-
-        upstreamHealth.recordSuccess(upstream, requestedModel);
-
-        if (clientWantsStream && upstreamResponse.body) {
-          return pipeUpstreamStream(upstreamResponse.body, res, req, upstreamResponse.status);
-        }
-
-        // Non-streaming response handling
-        const contentType = upstreamResponse.headers.get("content-type") || "";
-        if (contentType.includes("text/event-stream") && upstreamResponse.body) {
-          const aggregated = await aggregateStreamToResponse(upstreamResponse.body, requestedModel);
-          const bodyJson = JSON.stringify(aggregated);
-          res.writeHead(200, {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(bodyJson),
-            "access-control-allow-origin": "*",
-          });
-          return res.end(bodyJson);
-        }
-
-        const data = await upstreamResponse.text();
-        res.writeHead(upstreamResponse.status, {
-          "content-type": contentType || "application/json",
-          "access-control-allow-origin": "*",
-        });
-        return res.end(data);
-      } else {
-        // OpenCode Zen (v2 gate: /inference/v1)
-        const modelDef = findModel(requestedModel);
-        if (parsedBody.max_tokens !== undefined || parsedBody.max_completion_tokens !== undefined || parsedBody.max_output_tokens !== undefined) {
-          const reqTok = parsedBody.max_tokens ?? parsedBody.max_completion_tokens ?? parsedBody.max_output_tokens;
-          const effTok = effectiveMaxTokens(reqTok, modelDef, parsedBody);
-          if (parsedBody.max_output_tokens !== undefined) {
-            parsedBody.max_output_tokens = effTok;
-          } else if (parsedBody.max_completion_tokens !== undefined) {
-            parsedBody.max_completion_tokens = effTok;
-          } else {
-            parsedBody.max_tokens = effTok;
-          }
-        }
-
-        const { responsesPath } = transformOpencodeBody(parsedBody);
-        const aliases = parsedBody.__bansosToolAliases;
-        delete parsedBody.__bansosToolAliases;
-
-        const relayStats = getRelayStats();
-        if (relayStats.enabled && relayStats.url) {
-          const maxTok = parsedBody.max_tokens ?? parsedBody.max_output_tokens ?? parsedBody.max_completion_tokens;
-          if (typeof maxTok === "number" && maxTok > config.relayMaxTokens) {
-            if ("max_output_tokens" in parsedBody) {
-              parsedBody.max_output_tokens = config.relayMaxTokens;
-            } else if ("max_completion_tokens" in parsedBody) {
-              parsedBody.max_completion_tokens = config.relayMaxTokens;
-            } else {
-              parsedBody.max_tokens = config.relayMaxTokens;
-            }
-          }
-        }
-
-        const isResponsesEndpoint = pathname === "/v1/responses" || responsesPath || (parsedBody.input && !parsedBody.messages);
-        const targetPath = isResponsesEndpoint ? "/responses" : "/chat/completions";
-
-        const useBridge = config.opencodeBridgeUrl && config.opencodeBridgeUrl.length > 0;
-        const baseUrl = useBridge
-          ? config.opencodeBridgeUrl.replace(/\/+$/, "")
-          : (config.upstreamOpenCodeInference || "https://opencode.ai/inference/v1").replace(/\/+$/, "");
-        const fullUrl = `${baseUrl}${targetPath}`;
-
-        const headers = useBridge
-          ? { "content-type": "application/json" }
-          : opencodeHeaders(false);
-        headers["content-type"] = "application/json";
-
-        const body = useBridge
-          ? JSON.stringify(parsedBody)
-          : JSON.stringify(parsedBody); // transformed body already in parsedBody via transformOpencodeBody above
-
-        const upstreamResponse = await relayFetch(fullUrl, {
-          method: "POST",
-          headers,
-          body,
-          signal: AbortSignal.timeout(config.timeoutMs),
-        });
-
-        if (!upstreamResponse.ok) {
-          const errText = await upstreamResponse.text().catch(() => "Unknown upstream error");
-          const via = responseVia.get(upstreamResponse) ?? "direct";
-          const triage = recordUpstreamFailure({
-            upstream,
-            model: requestedModel,
-            status: upstreamResponse.status,
-            body: errText,
-            retryAfter: upstreamResponse.headers.get("retry-after"),
-            relayActive: via !== "direct",
-          });
-          if (triage.kind === "quota") {
-            burnSessionId();
-          }
-          if (triage.cooldownMs > 0) {
-            log("warn", "Upstream triaged, cooling down", {
-              upstream,
-              model: requestedModel,
-              kind: triage.kind,
-              cooldownMs: triage.cooldownMs,
-            });
-            res.setHeader("Retry-After", String(Math.ceil(triage.cooldownMs / 1000)));
-          }
-          return sendJsonError(res, upstreamResponse.status, `OpenCode upstream error: ${errText}`, "api_error");
-        }
-
-        upstreamHealth.recordSuccess(upstream, requestedModel);
-
-        if (clientWantsStream && upstreamResponse.body) {
-          return pipeUpstreamStream(upstreamResponse.body, res, req, upstreamResponse.status, aliases);
-        }
-
-        // Upstream OpenCode always streams; aggregate to standard JSON if client asked for non-stream
-        if (upstreamResponse.body) {
-          const aggregated = await aggregateStreamToResponse(upstreamResponse.body, requestedModel, aliases);
-          const bodyJson = JSON.stringify(aggregated);
-          res.writeHead(200, {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(bodyJson),
-            "access-control-allow-origin": "*",
-          });
-          return res.end(bodyJson);
-        }
-
-        let data = await upstreamResponse.text();
-        if (aliases) {
-          data = restoreToolAliases(data, aliases);
-        }
-        res.writeHead(upstreamResponse.status, {
-          "content-type": "application/json",
-          "access-control-allow-origin": "*",
-        });
-        return res.end(data);
-      }
-    } catch (err) {
-      log("error", "Proxy execution error", { error: err.message, stack: err.stack });
-      return sendJsonError(res, 502, `Proxy error: ${err.message}`, "api_error");
-    }
-  }
-
-  // Not Found
-  return sendJsonError(res, 404, `Endpoint ${pathname} not found`, "invalid_request_error");
+  if (method === 'POST' && pathname === '/v1/responses') return sendJsonError(res, 501,
+    'Responses API is not supported. Use /v1/chat/completions.', 'invalid_request_error', 'responses_not_supported');
+  if (method === 'POST' && pathname === '/v1/chat/completions') return handleChat(req, res);
+  return sendJsonError(res, 404, `Endpoint ${pathname} not found`, 'invalid_request_error');
 }

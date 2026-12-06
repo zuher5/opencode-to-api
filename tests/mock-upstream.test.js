@@ -36,9 +36,11 @@ test("Mock Upstream - Chat completions end-to-end tests", async (t) => {
   const originalKilo = config.kiloChatUrl;
   const originalZen = config.upstreamOpenCode;
   const originalInference = config.upstreamOpenCodeInference;
+  const originalBridge = config.opencodeBridgeUrl;
   config.kiloChatUrl = "http://127.0.0.1:18995/api/gateway/chat/completions";
   config.upstreamOpenCode = "http://127.0.0.1:18995";
   config.upstreamOpenCodeInference = "http://127.0.0.1:18995/inference/v1";
+  config.opencodeBridgeUrl = "http://127.0.0.1:18995/inference/v1";
 
   // Hermetic: never route through a persisted relay, and use a model that is
   // both curated and present in the live upstream catalog so the discovery
@@ -57,6 +59,7 @@ test("Mock Upstream - Chat completions end-to-end tests", async (t) => {
     config.kiloChatUrl = originalKilo;
     config.upstreamOpenCode = originalZen;
     config.upstreamOpenCodeInference = originalInference;
+    config.opencodeBridgeUrl = originalBridge;
     setRelayEnabled(relayWasEnabled);
   });
 

@@ -29,8 +29,8 @@ test("Upstream triage - cooldown fails fast without hitting upstream", async (t)
 
   await new Promise((resolve) => mockUpstream.listen(18996, "127.0.0.1", resolve));
 
-  const originalInference = config.upstreamOpenCodeInference;
-  config.upstreamOpenCodeInference = "http://127.0.0.1:18996/inference/v1";
+  const originalInference = config.opencodeBridgeUrl;
+  config.opencodeBridgeUrl = "http://127.0.0.1:18996/inference/v1";
 
   const { server, port, host } = await startServer(18992);
   const baseUrl = `http://${host}:${port}`;
@@ -45,7 +45,7 @@ test("Upstream triage - cooldown fails fast without hitting upstream", async (t)
   t.after(async () => {
     await stopServer(server);
     await new Promise((resolve) => mockUpstream.close(resolve));
-    config.upstreamOpenCodeInference = originalInference;
+    config.opencodeBridgeUrl = originalInference;
     setRelayEnabled(relayWasEnabled);
     upstreamHealth.reset();
   });
@@ -58,19 +58,19 @@ test("Upstream triage - cooldown fails fast without hitting upstream", async (t)
     });
 
   // 1. First quota 429 reaches the upstream and records a cooldown.
-  const first = await post("beam-free");
+  const first = await post("iceman-free");
   assert.equal(first.status, 429);
   assert.equal(upstreamHits, 1);
   assert.ok(Number(first.headers.get("retry-after")) > 0);
-  assert.equal(upstreamHealth.cooldown("opencode", "beam-free")?.kind, "quota");
+  assert.equal(upstreamHealth.cooldown("opencode", "iceman-free")?.kind, "quota");
 
   // 2. Second identical request fails fast: no new upstream hit.
-  const second = await post("beam-free");
+  const second = await post("iceman-free");
   assert.equal(second.status, 429);
   assert.equal(upstreamHits, 1, "cooldown must not replay the refusal upstream");
   const secondBody = await second.json();
-  assert.equal(secondBody.error?.code, "quota_exhausted");
-  assert.match(secondBody.error?.message, /quota/i);
+  assert.equal(secondBody.error?.code, "upstream_throttled");
+  assert.match(secondBody.error?.message, /throttl/i);
 
   // 3. A different model is unaffected.
   const other = await post("big-pickle");
@@ -84,7 +84,7 @@ test("Upstream triage - cooldown fails fast without hitting upstream", async (t)
   assert.equal(flagged.status, 403);
   assert.equal(upstreamHits, 3);
 
-  const afterFlag = await post("beam-free");
+  const afterFlag = await post("iceman-free");
   assert.equal(afterFlag.status, 503);
   assert.equal(upstreamHits, 3, "egress cooldown must cover every model");
   const flagBody = await afterFlag.json();

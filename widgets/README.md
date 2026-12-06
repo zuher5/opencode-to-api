@@ -1,131 +1,55 @@
-# opencode-to-api Widgets & Shortcuts
+# Widget dan shortcut Termux
 
-Kumpulan shortcut/widget untuk akses cepat ke server `opencode-to-api` dari Termux Android.
+Widget memakai lifecycle CLI `opapi` yang sama dengan terminal. Setup membutuhkan Node.js 20+, Bun, dan source lokal opencode-free-bridge; ikuti [README utama](../README.md) untuk konfigurasi lengkap. Lifecycle memerlukan Linux/Termux dengan `/proc`.
 
-## 📱 Termux:Widget (Home Screen)
+## Setup
 
-### Prasyarat
-1. Install **Termux:Widget** dari F-Droid/Play Store
-2. Tambahkan widget ke home screen:
-   - Long-press home screen → Widgets → Termux:Widget
-   - Pilih script yang diinginkan
+Jalankan dari checkout proyek:
 
-### Scripts Tersedia
-
-| Script | Fungsi |
-|--------|--------|
-| `opapi-start.sh` | Start server + buka Web GUI di browser |
-| `opapi-stop.sh` | Stop server |
-| `opapi-status.sh` | Cek status (model count, egress, uptime) via toast/notifikasi |
-| `opapi-verify.sh` | Jalankan `npm run verify:quick` di background |
-
-### Setup Otomatis
 ```bash
-# Link scripts ke ~/.shortcuts/ (untuk Termux:Widget)
+cd ~/opencode-to-api
+node src/cli.js setup --bridge-source /path/to/opencode-free-bridge
+node scripts/install-cli.mjs
+unalias opapi 2>/dev/null; hash -r
+opapi status
+```
+
+Setup membuat instalasi bridge dengan pin di `~/.opencode-to-api/bridge`. Installer memasang wrapper `opapi`, mencadangkan `~/.bashrc` sebelum membersihkan alias lama yang dikenali. Tidak ada unduhan runtime atau paket saat setup.
+
+Pasang Termux:Widget dan tambahkan widget ke layar utama. Buat shortcut berikut:
+
+```bash
 mkdir -p ~/.shortcuts
 ln -sf ~/opencode-to-api/widgets/opapi-start.sh ~/.shortcuts/
 ln -sf ~/opencode-to-api/widgets/opapi-stop.sh ~/.shortcuts/
 ln -sf ~/opencode-to-api/widgets/opapi-status.sh ~/.shortcuts/
 ln -sf ~/opencode-to-api/widgets/opapi-verify.sh ~/.shortcuts/
-
-# Make executable
-chmod +x ~/.shortcuts/opapi-*.sh
+chmod +x ~/opencode-to-api/widgets/opapi-*.sh
 ```
 
----
+| Shortcut | Perintah CLI yang digunakan |
+| --- | --- |
+| `opapi-start.sh` | `opapi start` — background |
+| `opapi-stop.sh` | `opapi stop` — cleanup proses milik peluncur |
+| `opapi-status.sh` | `opapi status` — status dan kesiapan |
+| `opapi-verify.sh` | `opapi verify --quick` — uji inferensi cepat |
 
-## ⚡ Shell Aliases (Quick CLI)
+Wrapper menggunakan CLI proyek yang sama; alias shell tidak diperlukan. Environment harus diekspor dalam lingkungan yang menjalankan widget. Widget tidak otomatis mewarisi konfigurasi dari terminal lain dan `.env` tidak dimuat otomatis.
 
-Tambahkan ke `~/.bashrc` atau `~/.zshrc`:
+## Terminal, dashboard, dan log
 
 ```bash
-# opencode-to-api aliases
-alias opapi-start='cd ~/opencode-to-api && nohup node src/index.js > /tmp/opapi.log 2>&1 & echo $! > /tmp/opapi.pid && sleep 1 && curl -sf http://127.0.0.1:18080/health && termux-open-url http://127.0.0.1:18080/'
-alias opapi-stop='kill $(cat /tmp/opapi.pid 2>/dev/null) 2>/dev/null || lsof -ti:18080 | xargs kill 2>/dev/null; rm -f /tmp/opapi.pid; termux-toast "opapi stopped"'
-alias opapi-status='curl -sf http://127.0.0.1:18080/health | jq . 2>/dev/null || echo "Not running"'
-alias opapi-logs='tail -f /tmp/opapi.log'
-alias opapi-verify='cd ~/opencode-to-api && npm run verify:quick'
-alias opapi-test='cd ~/opencode-to-api && npm test'
+opapi                 # Foreground; Ctrl+C membersihkan proses milik peluncur
+opapi start           # Background
+opapi status
+opapi logs
+opapi verify --quick
+opapi verify
+opapi stop
 ```
 
-Lalu: `source ~/.bashrc`
+`npm start` juga menjalankan CLI dalam mode foreground. State dan log default berada di `~/.opencode-to-api/run` (`OPAPI_STATE_DIR`). Bridge eksternal yang sehat hanya dipakai ulang setelah validasi identitas/pin dan tidak pernah dihentikan oleh CLI.
 
----
+Buka alamat dashboard dari `opapi status` (awal `http://127.0.0.1:18080/`) dan login dengan `LOCAL_API_KEY`. Kunci disimpan dalam `sessionStorage`, tidak dicetak di log atau info publik. Dashboard dapat ditambahkan ke layar utama melalui menu browser.
 
-## 🌐 PWA (Progressive Web App)
-
-Web GUI mendukung instalasi sebagai aplikasi mandiri:
-
-1. Buka `http://127.0.0.1:18080/` di Chrome/Edge/Firefox Android
-2. Menu (⋮) → **Install app** / **Add to Home screen**
-3. Aplikasi akan tersedia di app drawer & home screen
-
-**Fitur PWA:**
-- Offline caching via Service Worker
-- Shortcuts cepat: Chat Playground, Egress & Relay, Config & Keys
-- Fullscreen standalone mode
-- Theme color branding
-
----
-
-## 🔧 Manual Commands
-
-```bash
-# Start server (foreground)
-cd ~/opencode-to-api && node src/index.js
-
-# Start server (background)
-cd ~/opencode-to-api && nohup node src/index.js > /tmp/opapi.log 2>&1 &
-
-# Stop server
-kill $(lsof -ti:18080)
-
-# Health check
-curl http://127.0.0.1:18080/health
-
-# Quick verify
-cd ~/opencode-to-api && npm run verify:quick
-
-# Full test suite
-cd ~/opencode-to-api && npm test
-
-# View logs
-tail -f /tmp/opapi.log
-```
-
----
-
-## 📂 File Locations
-
-```
-~/opencode-to-api/
-├── widgets/
-│   ├── opapi-start.sh      # Start + open GUI
-│   ├── opapi-stop.sh       # Stop server
-│   ├── opapi-status.sh     # Status toast/notification
-│   ├── opapi-verify.sh     # Quick verify
-│   └── README.md           # This file
-├── src/web/
-│   ├── manifest.json       # PWA manifest
-│   ├── sw.js               # Service worker
-│   └── index.html          # Web GUI (with PWA support)
-└── src/router.js           # Added /manifest.json & /sw.js routes
-```
-
----
-
-## 🐛 Troubleshooting
-
-**Widget tidak jalan?**
-- Pastikan script executable: `chmod +x ~/.shortcuts/opapi-*.sh`
-- Cek log: `cat /tmp/opapi.log`
-- Pastikan Termux:Widget punya izin storage & notifikasi
-
-**PWA tidak bisa install?**
-- Harus diakses via HTTPS atau localhost (127.0.0.1)
-- Chrome: Menu → Install app
-- Firefox: Menu → Install
-
-**Port 18080 busy?**
-- Server auto-bump ke 18081-18100
-- Cek: `lsof -ti:18080,18081,18082,18083,18084`
+Jika widget gagal, periksa executable shortcut, ketersediaan Node/Bun, hasil `opapi status`, dan `opapi logs`. `GET /health` hanya menunjukkan liveness; `GET /health/ready` memeriksa dependency dan katalog. Untuk bridge khusus, ekspor `OPENCODE_BRIDGE_ENTRY` atau `OPENCODE_BRIDGE_URL`; untuk runtime khusus, ekspor `BUN_BIN`. Di Termux, `bun.real` dipilih otomatis bila tersedia. Lihat [.env.example](../.env.example) untuk timeout dan konfigurasi katalog.

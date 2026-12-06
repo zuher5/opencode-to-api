@@ -33,7 +33,7 @@
  */
 export function classifyUpstreamError(status, body) {
   const text = body ?? "";
-  if (status === 403 && /abusive traffic/i.test(text)) return "ip-flagged";
+  if (status === 403 && /abusive traffic|detect(?:ed)? abuse traffic|abuse of traffic/i.test(text)) return "ip-flagged";
   if (status === 403 && /FreeTierError/i.test(text)) return "shape-gate";
   if (status === 429) return "quota";
   if (/FreeUsageLimitError|Free usage limit|rate_limit_error|Rate limit exceeded/i.test(text)) {
@@ -230,5 +230,5 @@ export function describeCooldown(cd, now = Date.now()) {
   if (cd.kind === "ip-flagged") {
     return `Upstream flagged this egress IP (abusive traffic). Add or switch to a relay egress, then retry in ${secs}s.`;
   }
-  return `Upstream free-usage quota for this model is exhausted. Retry in ${secs}s.`;
+  return `Upstream throttled this model (capacity, allowance, or request gate). Retry in ${secs}s; this alone does not confirm quota exhaustion.`;
 }

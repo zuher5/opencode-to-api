@@ -193,7 +193,7 @@
       letter-spacing: 0.04em;
     }
 
-    input[type="text"], select {
+    input[type="text"], input[type="password"], select {
       width: 100%;
       background: var(--surface);
       border: 1px solid var(--border);
@@ -208,7 +208,7 @@
       transition: border-color 0.15s ease-out;
     }
 
-    input[type="text"]:focus, select:focus {
+    input[type="text"]:focus, input[type="password"]:focus, select:focus {
       border-color: var(--primary);
     }
 
@@ -561,7 +561,7 @@
     <div class="header-top">
       <div class="brand">
         <h1>OpenCode-to-API</h1>
-        <span class="badge-status" id="server-status"><span class="pulse-dot"></span> Online</span>
+        <span class="badge-status off" id="server-status">Sign in required</span>
       </div>
     </div>
     <nav>
@@ -571,6 +571,18 @@
     </nav>
   </header>
 
+  <section class="card" id="login-panel" style="margin-bottom:20px;">
+    <h2 class="card-title">Connect to your local API</h2>
+    <form onsubmit="event.preventDefault(); login()">
+      <label for="api-key-input">Local API key</label>
+      <input type="password" id="api-key-input" autocomplete="off" spellcheck="false" required placeholder="Enter the key configured for this server">
+      <p style="font-size:0.8rem; color:var(--secondary); margin-bottom:12px;">Your key is kept in this tab's session storage. It is used for chat and dashboard requests.</p>
+      <button class="btn" id="login-btn" type="submit">Connect</button>
+      <p id="login-status" role="status" style="margin-top:12px;"></p>
+    </form>
+  </section>
+
+  <main id="authenticated-content" hidden>
   <!-- TAB 1: CHAT PLAYGROUND -->
   <div id="tab-playground" class="tab-content active">
     <div class="grid grid-play">
@@ -580,8 +592,10 @@
         
         <label for="model-select">Model</label>
         <select id="model-select">
-          <option value="">Loading models...</option>
+          <option value="">Sign in to load models</option>
         </select>
+        <button class="btn btn-secondary btn-sm" id="refresh-models-btn" onclick="refreshModels()">Refresh models</button>
+        <p id="catalog-status" role="status" style="font-size:0.75rem; color:var(--secondary); margin:8px 0 16px;">Catalog not loaded.</p>
 
         <label for="temperature-input">Temperature: <span id="temp-val" style="color:var(--primary); font-weight:600;">0.7</span></label>
         <input type="range" id="temperature-input" min="0" max="1" step="0.1" value="0.7" style="width:100%; margin-bottom:16px; accent-color:var(--primary);" oninput="document.getElementById('temp-val').textContent=this.value">
@@ -609,7 +623,7 @@
         <div class="chat-messages" id="chat-messages">
           <div class="message assistant">
             <div class="msg-header">System</div>
-            Ready. Choose a model on the left to start testing free completions via OpenCode Zen or KiloCode Gateway.
+            Choose an available model to start a chat completion.
           </div>
         </div>
         <div class="chat-input-bar">
@@ -741,8 +755,9 @@
 
       <label>Local API Key</label>
       <div class="code-pill">
-        <code id="local-key-display">Loading...</code>
+        <code id="local-key-display">Stored for this tab</code>
         <button class="btn btn-secondary btn-sm" onclick="copyKey()">Copy</button>
+        <button class="btn btn-secondary btn-sm" onclick="logout()">Disconnect</button>
       </div>
 
       <label>OpenAI Base URL</label>
@@ -759,17 +774,68 @@
 <code id="curl-example">curl http://127.0.0.1:18080/v1/chat/completions \
   -H "Authorization: Bearer &lt;API_KEY&gt;" \
   -H "Content-Type: application/json" \
-  -d '{"model":"kilo-auto/free","messages":[{"role":"user","content":"Hello!"}]}'</code>
+  -d '{"model":"<MODEL_ID>","messages":[{"role":"user","content":"Hello!"}],"stream":true}'</code>
       </div>
     </div>
   </div>
 
+  </main>
+
   <script>
+    const KEY_STORAGE = 'opapi.sessionKey';
     let activeKey = "";
     let chatHistory = [];
     let abortController = null;
+    let catalogPoll = null;
+    let refreshPoll = null;
+
+    function showLogin(message = '') {
+      activeKey = '';
+      try { sessionStorage.removeItem(KEY_STORAGE); } catch {}
+      clearInterval(catalogPoll);
+      clearTimeout(refreshPoll);
+      if (abortController) abortController.abort();
+      document.getElementById('authenticated-content').hidden = true;
+      document.getElementById('login-panel').hidden = false;
+      document.getElementById('login-status').textContent = message;
+      document.getElementById('server-status').textContent = 'Sign in required';
+      document.getElementById('server-status').className = 'badge-status off';
+      document.getElementById('api-key-input').value = '';
+    }
+
+    function logout() {
+      showLogin('Disconnected. Enter your key to connect again.');
+      clearChat();
+    }
+
+    async function apiFetch(path, options = {}) {
+      const url = new URL(path, window.location.origin);
+      if (url.origin !== window.location.origin) throw new Error('Use this server for API requests.');
+      if (!activeKey) {
+        showLogin('Enter your local API key to continue.');
+        throw new Error('Sign in required.');
+      }
+      const headers = new Headers(options.headers);
+      headers.set('Authorization', 'Bearer ' + activeKey);
+      const res = await fetch(url.href, { ...options, headers, cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
+      if (res.status === 401) {
+        showLogin('Your key was rejected. Enter a valid local API key.');
+        throw new Error('Sign in required: the API key was rejected.');
+      }
+      return res;
+    }
+
+    function updateCurlExample() {
+      const model = document.getElementById('model-select').value || '<MODEL_ID>';
+      document.getElementById('curl-example').textContent =
+`curl ${window.location.origin}/v1/chat/completions \\
+  -H "Authorization: Bearer <API_KEY>" \\
+  -H "Content-Type: application/json" \\
+  -d '${JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello!' }], stream: true })}'`;
+    }
 
     function switchTab(btn, name) {
+      if (!activeKey) return;
       document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
       document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
       document.getElementById('tab-' + name).classList.add('active');
@@ -785,59 +851,149 @@
       }
     }
 
-    async function init() {
+    async function login() {
+      const key = document.getElementById('api-key-input').value.trim();
+      if (!key) return;
+      const button = document.getElementById('login-btn');
+      button.disabled = true;
+      activeKey = key;
       try {
-        const infoRes = await fetch('/api/info');
-        const info = await infoRes.json();
-        activeKey = info.apiKey || "";
-        document.getElementById('local-key-display').textContent = activeKey;
+        const res = await apiFetch('/api/info');
+        if (!res.ok) throw new Error('Cannot connect to this server. Please try again.');
+        await res.json();
+        try { sessionStorage.setItem(KEY_STORAGE, key); } catch {}
+        document.getElementById('api-key-input').value = '';
+        document.getElementById('login-panel').hidden = true;
+        document.getElementById('authenticated-content').hidden = false;
         document.getElementById('base-url-display').textContent = window.location.origin + '/v1';
-        document.getElementById('curl-example').textContent = 
-`curl ${window.location.origin}/v1/chat/completions \\
-  -H "Authorization: Bearer ${activeKey}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"kilo-auto/free","messages":[{"role":"user","content":"Hello!"}]}'`;
-
+        updateCurlExample();
         await loadModels();
+        await loadReadiness();
         await loadRelayData();
         await loadProxyData();
-      } catch (e) {
-        console.error("Initialization failed:", e);
+        clearInterval(catalogPoll);
+        if (activeKey) catalogPoll = setInterval(() => {
+          if (!document.hidden && activeKey) {
+            loadModels();
+            loadReadiness();
+          }
+        }, 30000);
+      } catch (err) {
+        showLogin(err.message);
+      } finally {
+        button.disabled = false;
       }
     }
 
-    async function loadModels() {
-      try {
-        const res = await fetch('/v1/models', {
-          headers: { 'Authorization': 'Bearer ' + activeKey }
-        });
-        const json = await res.json();
-        const select = document.getElementById('model-select');
-        select.innerHTML = '';
-        if (json.data && json.data.length) {
-          const kiloGroup = document.createElement('optgroup');
-          kiloGroup.label = "KiloCode Gateway (Free)";
-          const opencodeGroup = document.createElement('optgroup');
-          opencodeGroup.label = "OpenCode Zen (Free)";
+    async function init() {
+      document.getElementById('model-select').addEventListener('change', updateCurlExample);
+      let saved = '';
+      try { saved = sessionStorage.getItem(KEY_STORAGE) || ''; } catch {}
+      if (saved) {
+        document.getElementById('api-key-input').value = saved;
+        await login();
+      }
+    }
 
-          json.data.forEach(m => {
-            const opt = document.createElement('option');
-            opt.value = m.id;
-            opt.textContent = `${m.id} ${m.reasoning ? '(Reasoning)' : ''}`;
-            if (m.owned_by === 'kilocode') kiloGroup.appendChild(opt);
-            else opencodeGroup.appendChild(opt);
-          });
-          select.appendChild(kiloGroup);
-          select.appendChild(opencodeGroup);
+    async function loadReadiness() {
+      try {
+        const res = await apiFetch('/health/ready');
+        const data = await res.json();
+        const ready = res.ok && data.status === 'ready' && data.dependencies?.opencode?.ready === true;
+        const badge = document.getElementById('server-status');
+        badge.textContent = ready ? 'Ready' : 'Degraded';
+        badge.className = ready ? 'badge-status' : 'badge-status off';
+      } catch {
+        if (activeKey) {
+          document.getElementById('server-status').textContent = 'Unavailable';
+          document.getElementById('server-status').className = 'badge-status off';
         }
+      }
+    }
+
+    function modelStatus(model) {
+      const status = model.status || model.availability;
+      if (status === 'unavailable' || status === 'failed' || status === 'cooldown') return 'Temporarily unavailable';
+      if (status === 'degraded') return 'Degraded';
+      if (status === 'verified' || (!status && (model.lastSuccessAt || model.last_success_at))) return 'Verified';
+      return 'Not yet verified';
+    }
+
+    async function loadModels(catalog = null) {
+      const button = document.getElementById('refresh-models-btn');
+      try {
+        const [catalogRes, modelsRes] = await Promise.all([
+          catalog ? Promise.resolve(null) : apiFetch('/api/catalog'),
+          apiFetch('/v1/models')
+        ]);
+        if ((catalogRes && !catalogRes.ok) || !modelsRes.ok) throw new Error('Model list unavailable.');
+        const data = catalog || await catalogRes.json();
+        const routable = await modelsRes.json();
+        const select = document.getElementById('model-select');
+        const previous = select.value;
+        const metadata = new Map((data.models || []).map(model => [model.id, model]));
+        select.innerHTML = '';
+        for (const model of routable.data || []) {
+          const detail = metadata.get(model.id) || model;
+          const option = document.createElement('option');
+          option.value = model.id;
+          option.textContent = `${detail.name || model.id} · ${modelStatus(detail)}${detail.reasoning ? ' (Reasoning)' : ''}`;
+          select.appendChild(option);
+        }
+        if (!select.options.length) {
+          const option = document.createElement('option');
+          option.value = '';
+          option.textContent = 'No routable models available';
+          select.appendChild(option);
+        } else if ([...select.options].some(option => option.value === previous)) {
+          select.value = previous;
+        } else {
+          const verified = (routable.data || []).filter(model => (metadata.get(model.id)?.status || model.status || model.availability) === 'verified');
+          const preferred = verified.find(model => model.id === 'big-pickle') || verified[0];
+          if (preferred) select.value = preferred.id;
+          else {
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = 'Choose a model to verify with your request';
+            select.insertBefore(placeholder, select.firstChild);
+            select.value = '';
+          }
+        }
+        const timestamp = data.fetchedAt ? new Date(data.fetchedAt).toLocaleString() : 'not yet fetched';
+        const state = data.refreshing ? 'Refreshing' : data.stale ? 'Saved catalog (stale)' : 'Up to date';
+        const minutes = Math.max(1, Math.round((data.refreshIntervalMs || 300000) / 60000));
+        document.getElementById('catalog-status').textContent = `${state} · Updated: ${timestamp}. Automatic discovery every ${minutes} minutes.${data.lastError ? ' Last refresh failed; using saved model data.' : ''}`;
+        button.disabled = Boolean(data.refreshing);
+        updateCurlExample();
+        clearTimeout(refreshPoll);
+        if (data.refreshing && activeKey) refreshPoll = setTimeout(() => loadModels(), 2000);
       } catch (err) {
-        console.error("Failed querying model catalog", err);
+        document.getElementById('catalog-status').textContent = activeKey ? 'Model list unavailable. Try refreshing again.' : 'Sign in to load models.';
+        button.disabled = false;
+      }
+    }
+
+    async function refreshModels() {
+      const button = document.getElementById('refresh-models-btn');
+      button.disabled = true;
+      document.getElementById('catalog-status').textContent = 'Refreshing models…';
+      try {
+        const res = await apiFetch('/api/catalog/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        if (!res.ok) throw new Error('Model refresh unavailable.');
+        await loadModels(await res.json());
+      } catch {
+        document.getElementById('catalog-status').textContent = activeKey ? 'Refresh failed. Try again shortly.' : 'Sign in to refresh models.';
+        button.disabled = false;
       }
     }
 
     async function loadRelayData() {
       try {
-        const res = await fetch('/api/relay');
+        const res = await apiFetch('/api/relay');
         const data = await res.json();
         
         document.getElementById('relay-toggle').checked = Boolean(data.enabled);
@@ -861,16 +1017,29 @@
             const isActive = r.url === data.url;
             const item = document.createElement('div');
             item.className = 'relay-item';
-            item.innerHTML = `
-              <div style="flex:1;">
-                <div class="relay-url">${isActive ? '★ ' : ''}${r.url}</div>
-                <div class="relay-label">${r.label || 'Relay'} · ${r.healthy ? 'Healthy' : 'Cooling down'}</div>
-              </div>
-              <div style="display:flex; gap:8px;">
-                ${!isActive ? `<button class="btn btn-secondary btn-sm" onclick="setActiveRelay('${r.url}')">Use</button>` : '<span style="font-size:0.75rem; color:#059669; font-weight:600; padding:6px;">Active</span>'}
-                <button class="btn btn-danger btn-sm" onclick="removeRelay('${r.url}')">Delete</button>
-              </div>
-            `;
+            const details = document.createElement('div');
+            details.style.flex = '1';
+            const url = document.createElement('div');
+            url.className = 'relay-url';
+            url.textContent = `${isActive ? '★ ' : ''}${r.url}`;
+            const label = document.createElement('div');
+            label.className = 'relay-label';
+            label.textContent = `${r.label || 'Relay'} · ${r.healthy ? 'Healthy' : 'Cooling down'}`;
+            details.appendChild(url);
+            details.appendChild(label);
+            item.appendChild(details);
+            if (!isActive) {
+              const use = document.createElement('button');
+              use.className = 'btn btn-secondary btn-sm';
+              use.textContent = 'Use';
+              use.onclick = () => setActiveRelay(r.url);
+              item.appendChild(use);
+            }
+            const remove = document.createElement('button');
+            remove.className = 'btn btn-danger btn-sm';
+            remove.textContent = 'Delete';
+            remove.onclick = () => removeRelay(r.url);
+            item.appendChild(remove);
             container.appendChild(item);
           });
         }
@@ -887,7 +1056,7 @@
       if (!box) return;
       let cd = null;
       try {
-        const info = await (await fetch('/api/info')).json();
+        const info = await (await apiFetch('/api/info')).json();
         cd = info.cooldowns;
       } catch {
         return;
@@ -925,19 +1094,24 @@
       for (const it of items) {
         const div = document.createElement('div');
         div.className = 'relay-item';
-        div.innerHTML = `
-          <div style="flex:1;">
-            <div class="relay-url" style="color:${it.critical ? '#dc2626' : 'var(--primary)'};">${it.title}</div>
-            <div class="relay-label">${it.detail}</div>
-          </div>
-        `;
+        const details = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'relay-url';
+        title.style.color = it.critical ? '#dc2626' : 'var(--primary)';
+        title.textContent = it.title;
+        const detail = document.createElement('div');
+        detail.className = 'relay-label';
+        detail.textContent = it.detail;
+        details.appendChild(title);
+        details.appendChild(detail);
+        div.appendChild(details);
         box.appendChild(div);
       }
     }
 
     async function loadProxyData() {
       try {
-        const res = await fetch('/api/proxy');
+        const res = await apiFetch('/api/proxy');
         const data = await res.json();
 
         document.getElementById('proxy-toggle').checked = Boolean(data.enabled);
@@ -961,12 +1135,14 @@
     }
 
     async function toggleProxy(enabled) {
-      await fetch('/api/proxy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled })
-      });
-      await loadProxyData();
+      try {
+        await apiFetch('/api/proxy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled })
+        });
+        await loadProxyData();
+      } catch (err) { if (activeKey) alert(err.message); }
     }
 
     async function submitSaveProxy() {
@@ -976,7 +1152,7 @@
       const pool = rawPool.split('\n').map(s => s.trim()).filter(Boolean);
 
       try {
-        const res = await fetch('/api/proxy', {
+        const res = await apiFetch('/api/proxy', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url, strategy, pool })
@@ -993,31 +1169,37 @@
     }
 
     async function toggleRelay(enabled) {
-      await fetch('/api/relay', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'toggle', enabled })
-      });
-      await loadRelayData();
+      try {
+        await apiFetch('/api/relay', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'toggle', enabled })
+        });
+        await loadRelayData();
+      } catch (err) { if (activeKey) alert(err.message); }
     }
 
     async function setActiveRelay(url) {
-      await fetch('/api/relay', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'use', url })
-      });
-      await loadRelayData();
+      try {
+        await apiFetch('/api/relay', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'use', url })
+        });
+        await loadRelayData();
+      } catch (err) { if (activeKey) alert(err.message); }
     }
 
     async function removeRelay(url) {
       if (!confirm(`Remove relay ${url}?`)) return;
-      await fetch('/api/relay', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'remove', url })
-      });
-      await loadRelayData();
+      try {
+        await apiFetch('/api/relay', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'remove', url })
+        });
+        await loadRelayData();
+      } catch (err) { if (activeKey) alert(err.message); }
     }
 
     async function submitAddRelay() {
@@ -1026,7 +1208,7 @@
       const auth = document.getElementById('new-relay-auth').value.trim();
       if (!url) return alert('Please enter a relay worker URL');
       try {
-        const res = await fetch('/api/relay', {
+        const res = await apiFetch('/api/relay', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'add', url, label, auth })
@@ -1055,7 +1237,7 @@
       btn.textContent = 'Deploying...';
       try {
         const action = provider === 'cloudflare' ? 'deploy-cloudflare' : 'deploy-vercel';
-        const res = await fetch('/api/relay', {
+        const res = await apiFetch('/api/relay', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action, token, name: name || undefined })
@@ -1118,11 +1300,10 @@
       abortController = new AbortController();
 
       try {
-        const res = await fetch('/v1/chat/completions', {
+        const res = await apiFetch('/v1/chat/completions', {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + activeKey
+            'Content-Type': 'application/json'
           },
           body: JSON.stringify({
             model,
@@ -1225,6 +1406,7 @@
     }
 
     function copyKey() {
+      if (!activeKey) return;
       navigator.clipboard.writeText(activeKey);
       alert('Local API key copied to clipboard.');
     }

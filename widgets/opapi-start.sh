@@ -1,53 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# opencode-to-api widget starter for Termux:Widget
-# Add this to ~/.shortcuts/ or use Termux:Widget to place on home screen
-
-cd /data/data/com.termux/files/home/opencode-to-api || exit 1
-
-# Ensure we're using the right node
-export PATH="/data/data/com.termux/files/usr/bin:$PATH"
-
-# Start opencode-free-bridge (Bun) if not already running on port 20129
-if ! curl -sf "http://127.0.0.1:20129/health" >/dev/null 2>&1; then
-    if command -v bun.real >/dev/null 2>&1; then
-        env -u LD_PRELOAD -u LD_LIBRARY_PATH nohup bun.real /data/data/com.termux/files/home/tmp/ofb/server.js > "$TMPDIR/ofb.log" 2>&1 &
-        OFB_PID=$!
-        echo $OFB_PID > "$TMPDIR/ofb.pid"
-        # Wait for bridge to be ready
-        for i in {1..20}; do
-            if curl -sf "http://127.0.0.1:20129/health" >/dev/null 2>&1; then
-                break
-            fi
-            sleep 0.5
-        done
-    fi
-fi
-
-# Start server in background, capture PID
-export OPENCODE_BRIDGE_URL=http://127.0.0.1:20129/v1
-nohup node src/index.js > "$TMPDIR/opapi.log" 2>&1 &
-PID=$!
-echo $PID > "$TMPDIR/opapi.pid"
-
-# Wait for server to be ready and detect actual port
-ACTUAL_PORT=18080
-for i in {1..15}; do
-    for port in $(seq 18080 18100); do
-        if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
-            ACTUAL_PORT=$port
-            break 2
-        fi
-    done
-    sleep 0.5
-done
-
-# Open Web GUI in default browser
-termux-open-url "http://127.0.0.1:$ACTUAL_PORT/"
-
-# Show notification
-termux-notification \
-    --title "opencode-to-api" \
-    --content "Server running on http://127.0.0.1:$ACTUAL_PORT" \
-    --id "opapi" \
-    --ongoing \
-    --action "termux-open-url http://127.0.0.1:$ACTUAL_PORT/"
+source "$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")/opapi-common.sh"
+RESULT="$(cli start --json)" || exit 1
+URL="$(printf '%s' "$RESULT" | "$OPAPI_NODE_BIN" -e 'let s="";process.stdin.on("data",b=>s+=b);process.stdin.on("end",()=>console.log(JSON.parse(s).url))')"
+notify "opencode-to-api ready at $URL"
+if command -v termux-open-url >/dev/null 2>&1; then termux-open-url "$URL/" || true; fi

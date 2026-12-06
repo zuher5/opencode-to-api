@@ -1,163 +1,91 @@
-import test from "node:test";
+import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { getAliveCatalog, findModel, modelsFromCache } from "../src/catalog/discovery.js";
-import {
-  OPENCODE_MODELS,
-  KILO_MODELS,
-  ALL_KNOWN_MODELS,
-  KILO_MODEL_IDS,
-  OPENCODE_MODEL_IDS,
-  OPENCODE_RESPONSES_MODELS,
-} from "../src/catalog/definitions.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { config } from "../src/config.js";
+import { getAliveCatalog, getRegistrySnapshot, findModel, modelsFromCache, stopCatalogRefresh } from "../src/catalog/discovery.js";
+import { CATALOG_BOOTSTRAP, OPENCODE_MODELS, KILO_MODELS, ALL_KNOWN_MODELS, KILO_MODEL_IDS, OPENCODE_MODEL_IDS, OPENCODE_RESPONSES_MODELS } from "../src/catalog/definitions.js";
 
-test("Catalog - Models definition and discovery (v0.8.0 sweep)", () => {
+let dataDir;
+const previous = { ...config };
+beforeEach((t) => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "catalog-models-"));
+  config.dataDir = dataDir;
+  t.mock.method(Date, "now", () => CATALOG_BOOTSTRAP.fetchedAt + 1000);
+  t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected network access"); });
+});
+afterEach(() => {
+  stopCatalogRefresh();
+  Object.assign(config, previous);
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+test("offline snapshot exposes the 11 audited OpenCode models and eight Kilo fallbacks", () => {
   const catalog = getAliveCatalog();
-  assert.equal(catalog.length, 19, "Should have exactly 19 curated models (sweep 2026-11-07)");
-  assert.equal(OPENCODE_MODELS.length, 11, "Should have 11 OpenCode models");
-  assert.equal(KILO_MODELS.length, 8, "Should have 8 Kilo models");
-
-  // Check an OpenCode model
-  const beam = findModel("beam-free");
-  assert.ok(beam);
-  assert.equal(beam.source, "opencode");
-  assert.equal(beam.contextWindow, 1_048_576);
-
-  // Check OpenCode additions
-  const crouton = findModel("crouton-alpha-free");
-  assert.ok(crouton);
-  assert.equal(crouton.source, "opencode");
-  assert.equal(crouton.contextWindow, 1_048_576);
-
-  const iceman = findModel("iceman-free");
-  assert.ok(iceman);
-  assert.equal(iceman.source, "opencode");
-  assert.equal(iceman.contextWindow, 262_144);
-
-  const inkling = findModel("inkling-2-small-free");
-  assert.ok(inkling);
-  assert.equal(inkling.source, "opencode");
-  assert.equal(inkling.contextWindow, 1_048_576);
-
-  // Check DeepSeek context bump (320k)
-  const deepseek = findModel("deepseek-v4.1-flash-free");
-  assert.ok(deepseek);
-  assert.equal(deepseek.contextWindow, 320_000);
-  assert.equal(deepseek.maxTokens, 64_000);
-
-  // Check a Kilo model
-  const kiloAuto = findModel("kilo-auto/free");
-  assert.ok(kiloAuto);
-  assert.equal(kiloAuto.source, "kilo");
-
-  // Check nonexistent model
-  const missing = findModel("non-existent-model");
-  assert.equal(missing, null);
-
-  // No duplicate ids across providers
-  const ids = ALL_KNOWN_MODELS.map((m) => m.id);
-  assert.equal(new Set(ids).size, ids.length, "Model ids must be unique");
-  assert.equal(OPENCODE_MODEL_IDS.size, OPENCODE_MODELS.length);
-  assert.equal(KILO_MODEL_IDS.size, KILO_MODELS.length);
-});
-
-test("Catalog - v0.8.0 additions register and route correctly", () => {
-  const newOpencode = ["crouton-alpha-free", "iceman-free", "inkling-2-small-free", "flint-40b-free"];
-  const newKilo = ["nvidia/nemotron-3.5-lightning:free"];
-
-  const models = modelsFromCache({
-    fetchedAt: 1,
-    opencode: newOpencode,
-    kilo: newKilo,
-  });
-
-  for (const id of newOpencode) {
-    assert.ok(OPENCODE_MODELS.some((m) => m.id === id), `Missing OpenCode model ${id}`);
-    const resolved = models.find((m) => m.id === id);
-    assert.equal(resolved?.source, "opencode");
-    assert.equal(KILO_MODEL_IDS.has(id), false);
-  }
-
-  for (const id of newKilo) {
-    assert.ok(KILO_MODELS.some((m) => m.id === id), `Missing Kilo model ${id}`);
-    const resolved = models.find((m) => m.id === id);
-    assert.equal(resolved?.source, "kilo");
-    assert.equal(KILO_MODEL_IDS.has(id), true);
-  }
-
-  // Paid IDs stay excluded
-  for (const id of ["deepseek-v4.1-flash", "glm-5.3-flash"]) {
-    assert.equal(ALL_KNOWN_MODELS.some((m) => m.id === id), false);
-  }
-});
-
-test("Catalog - curated list is authoritative, not the live catalog", () => {
-  // A cache that lists only a subset must not hide the other curated models.
-  const liveCache = { fetchedAt: 1, opencode: ["beam-free"], kilo: ["kilo-auto/free"] };
-  const models = modelsFromCache(liveCache);
-  assert.equal(models.length, 19);
-
-  // Online and offline starts must expose the same catalog.
-  const offline = modelsFromCache({ fetchedAt: 0 });
-  assert.deepEqual(
-    models.map((m) => m.id),
-    offline.map((m) => m.id),
-    "online and offline catalog must match",
-  );
-
-  // A cache listing unknown/foreign ids adds nothing.
-  const foreign = modelsFromCache({
-    fetchedAt: 1,
-    opencode: ["not-a-real-model"],
-    kilo: ["also/fake:free"],
-  });
-  assert.equal(foreign.length, 19);
-});
-
-test("Catalog - v0.8.0 sweep: dead upstream models are dropped", () => {
-  // OpenCode: dropped upstream / absent from catalog
-  const droppedOpencode = [
-    "minimax-m3.1-flash-free",
-    "nemotron-3-ultra-free",
-    "longcat-2.5-preview-free",
-    "cat-jam-free",
-    "muse-spark-1.3-contributor-free",
-    "muse-spark-1.2-contributor-free",
-    "space-bunny-free",
-    "ll-alpha-free",
-    "step-5-preview-free",
-    "ling-3.0-flash-fin-free",
-    "ling-3.1-flash-free",
-    "pulse-alpha-free",
-  ];
-  // Kilo: 404 / 401 / 429
-  const droppedKilo = [
-    "minimax/minimax-m3.1-flash:free",
-    "thinkingmachines/inkling-small:free",
-    "stealth/cat-jam",
-    "stealth/glyph-cluster",
-    "poolside/laguna-xs-2.1:free",
-    "liquid/lfm-2.5-2.6b:free",
-    "recursive/flint-v1.0:free",
-    "xingchen-agi/xing4.0-29b-a4b:free",
-    "nvidia/nemotron-3-super-120b-a12b:free",
-    "nvidia/nemotron-3.5-content-safety:free",
-    "poolside/laguna-s-2.1:free",
-  ];
-
-  for (const id of [...droppedOpencode, ...droppedKilo]) {
-    assert.equal(
-      ALL_KNOWN_MODELS.some((m) => m.id === id),
-      false,
-      `Dropped model ${id} must not be registered`,
-    );
-  }
-
-  // muse-spark class is gone, so nothing is pinned to the Responses endpoint
+  assert.equal(catalog.length, 19);
+  assert.equal(OPENCODE_MODELS.length, 11);
+  assert.equal(KILO_MODELS.length, 8);
+  assert.equal(findModel("hy4-flash-free")?.status, "verified");
+  assert.equal(findModel("kilo-auto/free")?.status, "unverified", "historical Kilo definitions do not invent recent verification");
+  assert.equal(findModel("deepseek-v4.1-flash-free").contextWindow, 200000);
+  assert.equal(findModel("deepseek-v4.1-flash-free").maxTokens, 32000);
+  assert.equal(findModel("non-existent"), null);
+  assert.equal(new Set(ALL_KNOWN_MODELS.map((m) => m.id)).size, ALL_KNOWN_MODELS.length);
+  assert.equal(OPENCODE_MODEL_IDS.size, 11);
+  assert.equal(KILO_MODEL_IDS.size, 8);
   assert.equal(OPENCODE_RESPONSES_MODELS.size, 0);
 });
 
-test("Catalog - Fallback when cache is empty", () => {
-  const emptyCache = { fetchedAt: 0, opencode: [], kilo: [] };
-  const models = modelsFromCache(emptyCache);
-  assert.equal(models.length, 19, "Fallback should provide all 19 known models");
+test("bootstrap keeps timestamp and inference provenance without marking Tidepool verified", () => {
+  assert.equal(CATALOG_BOOTSTRAP.provenance.kind, "offline-audit");
+  assert.equal(CATALOG_BOOTSTRAP.models.filter((m) => m.lastSuccessAt).length, 11);
+  for (const model of CATALOG_BOOTSTRAP.models.filter((m) => m.lastSuccessAt)) {
+    assert.equal(model.lastSuccessAt, Date.parse(CATALOG_BOOTSTRAP.provenance.checkedAt));
+    assert.ok(model.evidence.inference.startsWith("results/"));
+    assert.equal(model.evidence.timestampSource, "summary.json#checkedAt");
+  }
+  const snapshot = getRegistrySnapshot();
+  const tidepool = snapshot.models.find((m) => m.id === "tidepool-alpha-free");
+  assert.equal(tidepool.lastSuccessAt, null);
+  assert.equal(tidepool.lastFailureKind, "unavailable");
+  assert.equal(tidepool.status, "unavailable");
+  assert.equal(tidepool.routable, false);
+  assert.equal(findModel(tidepool.id), null);
+});
+
+test("retired metadata rows remain visible but cannot route", () => {
+  for (const id of ["beam-free", "crouton-alpha-free", "inkling-2-small-free", "glm-5.3-flash-free"]) {
+    const model = getRegistrySnapshot().models.find((m) => m.id === id);
+    assert.equal(model.status, "retired");
+    assert.equal(model.routable, false);
+    assert.equal(findModel(id), null);
+    assert.equal(OPENCODE_MODEL_IDS.has(id), false);
+  }
+});
+
+test("a valid empty legacy cache never falls back to static definitions", () => {
+  assert.deepEqual(modelsFromCache({ fetchedAt: 1, opencode: [], kilo: [] }), []);
+  assert.deepEqual(modelsFromCache({ version: 2, fetchedAt: 1, models: [], sources: {}, verification: {} }), []);
+  assert.equal(modelsFromCache({ fetchedAt: 0 }).length, 19);
+});
+
+test("legacy cache can introduce free metadata IDs but cannot inject unpriced unknown IDs", () => {
+  const models = modelsFromCache({
+    fetchedAt: 1, opencode: ["unknown-paid", "new-free"], kilo: ["arbitrary/free"],
+    catalogApi: { freeModels: ["new-free"], modelFacts: { "new-free": { reasoning: null, contextWindow: 12345, maxOutput: 2345 } }, modelFamilies: { tomorrow: "new-free" } },
+  });
+  assert.deepEqual(models.map((m) => m.id), ["new-free"]);
+  assert.equal(models[0].status, "unverified");
+  assert.equal(models[0].contextWindow, 12345);
+  assert.equal(models[0].maxTokens, 2345);
+});
+
+test("registry snapshots are defensive copies and unknown capabilities remain null", () => {
+  const first = getRegistrySnapshot();
+  first.models[0].name = "changed";
+  first.models[0].input.push("changed");
+  const second = getRegistrySnapshot();
+  assert.notEqual(second.models[0].name, "changed");
+  assert.equal(second.models[0].input.includes("changed"), false);
 });

@@ -2,11 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { initLocalAuth, getLocalApiKey, validateLocalAuth } from "../src/auth/local-auth.js";
 
-const EXPECTED_KEY = "sk-2004";
+import { config } from "../src/config.js";
+
+const EXPECTED_KEY = config.localApiKey;
 
 test("Local Auth - fixed local API key and validation", () => {
   const key = initLocalAuth();
-  assert.equal(key, EXPECTED_KEY, "Local API key should be sk-2004");
+  assert.equal(key, EXPECTED_KEY, "Configured local API key should be used");
   assert.equal(key, getLocalApiKey(), "Key should be consistent across calls");
 
   // Valid Bearer

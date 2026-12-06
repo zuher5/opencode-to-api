@@ -1,7 +1,7 @@
 // opencode-to-api Service Worker
 // Provides offline caching for the Web GUI
 
-const CACHE_NAME = 'opapi-v1.6.0';
+const CACHE_NAME = 'opapi-v1.8.0-auth';
 const STATIC_ASSETS = [
   '/',
   '/gui',
@@ -34,13 +34,11 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Skip non-GET requests
-  if (request.method !== 'GET') return;
-
-  // Skip API calls - always fetch fresh
-  if (url.pathname.startsWith('/v1/') || url.pathname.startsWith('/api/')) {
-    return;
-  }
+  // Only the public shell may be cached. Credentials and API/health responses
+  // always go directly to the network, including requests outside the shell.
+  if (url.origin !== self.location.origin || request.method !== 'GET' ||
+      request.headers.has('authorization') || !STATIC_ASSETS.includes(url.pathname) ||
+      url.search) return;
 
   event.respondWith(
     caches.match(request).then((cachedResponse) => {

@@ -58,7 +58,10 @@ export function startServer(basePort = config.port) {
 export function stopServer(server) {
   return new Promise((resolve) => {
     if (!server) return resolve();
+    const deadline = setTimeout(() => server.closeAllConnections?.(), 2000);
+    deadline.unref?.();
     server.close(() => {
+      clearTimeout(deadline);
       resolve();
     });
     server.closeIdleConnections?.();

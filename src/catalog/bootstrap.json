@@ -1,0 +1,524 @@
+{
+  "version": 2,
+  "provenance": {
+    "kind": "offline-audit",
+    "directory": "/data/data/com.termux/files/home/tmp/opapi-audit/",
+    "checkedAt": "2026-12-06T08:32:25.350Z",
+    "commit": "1f5c7df6aa636e9dc0637cb5817d7263ef1635aa",
+    "metadata": "catalog/models-opencode.json",
+    "zen": "catalog/zen-v1-models.json",
+    "verification": "summary.json#models",
+    "timestampNote": "Individual result files contain no checkedAt. Verification timestamps use the audit summary checkedAt, not file modification or generation time."
+  },
+  "fetchedAt": 1796545945350,
+  "models": [
+    {
+      "id": "big-pickle",
+      "name": "Big Pickle",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 200000,
+      "maxTokens": 32000,
+      "input": [
+        "text"
+      ],
+      "inputLimit": 160000,
+      "toolCall": true,
+      "family": "big-pickle",
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-bigpickle-nonstream.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "mimo-v2.6-flash-free",
+      "name": "MiMo-V2.6-Flash Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 200000,
+      "maxTokens": 32000,
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "mimo-flash-free",
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-mimo.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-free",
+      "name": "DeepSeek V4.1 Flash Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 200000,
+      "maxTokens": 32000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "deepseek-flash-free",
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-deepseek.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "iceman-free",
+      "name": "Iceman Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 262144,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": null,
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-iceman.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "flint-40b-free",
+      "name": "Flint 40B Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 262144,
+      "maxTokens": 65536,
+      "input": [
+        "text"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "flint-free",
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-flint.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "nemotron-3.5-super-vl-free",
+      "name": "Nemotron 3.5 Super VL Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimit": 1048576,
+      "toolCall": true,
+      "family": "nemotron-super-free",
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-nemotron-vl.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "nemotron-3.5-lightning-free",
+      "name": "Nemotron 3.5 Lightning Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 262144,
+      "maxTokens": 262144,
+      "input": [
+        "text"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "nemotron-lightning-free",
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-nemotron-lightning.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "hy4-flash-free",
+      "name": "Hy4 flash Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimit": 983040,
+      "toolCall": true,
+      "family": "hy-flash-free",
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-hy4.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "seaglass-alpha-free",
+      "name": "Seaglass Alpha Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": null,
+      "protocols": [
+        "chat-completions"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-seaglass.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "subq-savant-1.4-free",
+      "name": "SubQ Savant 1.4 Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 4194304,
+      "maxTokens": 4194304,
+      "input": [
+        "text",
+        "image",
+        "pdf"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "subq-savant",
+      "protocols": [
+        "responses"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-subq.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "tinsel-alpha-free",
+      "name": "Tinsel Alpha Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 524288,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "audio",
+        "pdf"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": null,
+      "protocols": [
+        "responses"
+      ],
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": 1796545945350,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "verifiedProtocols": [
+        "chat-completions"
+      ],
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": "catalog/zen-v1-models.json",
+        "inference": "results/bridged-model-tinsel.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "tidepool-alpha-free",
+      "name": "Tidepool Alpha Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": null,
+      "protocols": null,
+      "free": true,
+      "excluded": null,
+      "advertised": true,
+      "lastSuccessAt": null,
+      "lastFailureAt": 1796545945350,
+      "lastFailureKind": "unavailable",
+      "lastFailureStatus": 400,
+      "evidence": {
+        "http": 400,
+        "message": "Upstream request failed: Model is unavailable.",
+        "metadata": "catalog/models-opencode.json",
+        "zen": null,
+        "inference": "results/bridge-model-tidepool.json",
+        "timestampSource": "summary.json#checkedAt"
+      }
+    },
+    {
+      "id": "beam-free",
+      "name": "Beam Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "beam-free",
+      "protocols": null,
+      "free": true,
+      "excluded": "deprecated",
+      "advertised": true,
+      "lastSuccessAt": null,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": null,
+        "inference": null,
+        "timestampSource": null
+      }
+    },
+    {
+      "id": "crouton-alpha-free",
+      "name": "Crouton Alpha Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 270000,
+      "input": [
+        "text",
+        "image",
+        "video",
+        "pdf"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": null,
+      "protocols": null,
+      "free": true,
+      "excluded": "deprecated",
+      "advertised": true,
+      "lastSuccessAt": null,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": null,
+        "inference": null,
+        "timestampSource": null
+      }
+    },
+    {
+      "id": "inkling-2-small-free",
+      "name": "Inkling 2 Small Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 1048576,
+      "maxTokens": 262144,
+      "input": [
+        "text",
+        "image"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "inkling-small-free",
+      "protocols": null,
+      "free": true,
+      "excluded": "deprecated",
+      "advertised": true,
+      "lastSuccessAt": null,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": null,
+        "inference": null,
+        "timestampSource": null
+      }
+    },
+    {
+      "id": "glm-5.3-flash-free",
+      "name": "GLM-5.3-Flash Free",
+      "source": "opencode",
+      "reasoning": true,
+      "contextWindow": 200000,
+      "maxTokens": 32000,
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "inputLimit": null,
+      "toolCall": true,
+      "family": "glm-flash-free",
+      "protocols": null,
+      "free": true,
+      "excluded": "deprecated",
+      "advertised": true,
+      "lastSuccessAt": null,
+      "lastFailureAt": null,
+      "lastFailureKind": null,
+      "evidence": {
+        "metadata": "catalog/models-opencode.json",
+        "zen": null,
+        "inference": null,
+        "timestampSource": null
+      }
+    }
+  ]
+}
