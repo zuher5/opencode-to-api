@@ -561,7 +561,7 @@
     <div class="header-top">
       <div class="brand">
         <h1>OpenCode-to-API</h1>
-        <span class="badge-status off" id="server-status">Sign in required</span>
+        <span class="badge-status off" id="server-status">Checking…</span>
       </div>
     </div>
     <nav>
@@ -571,18 +571,7 @@
     </nav>
   </header>
 
-  <section class="card" id="login-panel" style="margin-bottom:20px;">
-    <h2 class="card-title">Connect to your local API</h2>
-    <form onsubmit="event.preventDefault(); login()">
-      <label for="api-key-input">Local API key</label>
-      <input type="password" id="api-key-input" autocomplete="off" spellcheck="false" required placeholder="Enter the key configured for this server">
-      <p style="font-size:0.8rem; color:var(--secondary); margin-bottom:12px;">Your key is kept in this tab's session storage. It is used for chat and dashboard requests.</p>
-      <button class="btn" id="login-btn" type="submit">Connect</button>
-      <p id="login-status" role="status" style="margin-top:12px;"></p>
-    </form>
-  </section>
-
-  <main id="authenticated-content" hidden>
+  <main>
   <!-- TAB 1: CHAT PLAYGROUND -->
   <div id="tab-playground" class="tab-content active">
     <div class="grid grid-play">
@@ -592,10 +581,10 @@
         
         <label for="model-select">Model</label>
         <select id="model-select">
-          <option value="">Sign in to load models</option>
+          <option value="">Loading models…</option>
         </select>
         <button class="btn btn-secondary btn-sm" id="refresh-models-btn" onclick="refreshModels()">Refresh models</button>
-        <p id="catalog-status" role="status" style="font-size:0.75rem; color:var(--secondary); margin:8px 0 16px;">Catalog not loaded.</p>
+        <p id="catalog-status" role="status" style="font-size:0.75rem; color:var(--secondary); margin:8px 0 16px;">Loading the bridge catalog…</p>
 
         <label for="temperature-input">Temperature: <span id="temp-val" style="color:var(--primary); font-weight:600;">0.7</span></label>
         <input type="range" id="temperature-input" min="0" max="1" step="0.1" value="0.7" style="width:100%; margin-bottom:16px; accent-color:var(--primary);" oninput="document.getElementById('temp-val').textContent=this.value">
@@ -751,18 +740,13 @@
   <!-- TAB 3: CONFIG & KEYS -->
   <div id="tab-keys" class="tab-content">
     <div class="card">
-      <h2 class="card-title">Credentials & Endpoints</h2>
+      <h2 class="card-title">Endpoints</h2>
 
-      <label>Local API Key</label>
-      <div class="code-pill">
-        <code id="local-key-display">Stored for this tab</code>
-        <button class="btn btn-secondary btn-sm" onclick="copyKey()">Copy</button>
-        <button class="btn btn-secondary btn-sm" onclick="logout()">Disconnect</button>
-      </div>
+      <p style="font-size:0.8rem; color:var(--secondary); margin-bottom:12px;">This dashboard has no login and only accepts requests from this device (loopback). Chat here needs no key. Applications that call <code>/v1</code> use the configured local API key.</p>
 
       <label>OpenAI Base URL</label>
       <div class="code-pill">
-        <code id="base-url-display">http://127.0.0.1:18080/v1</code>
+        <code id="base-url-display">http://127.0.0.1:20129/v1</code>
         <button class="btn btn-secondary btn-sm" onclick="copyBaseUrl()">Copy</button>
       </div>
 
@@ -771,10 +755,10 @@
         <button class="btn btn-secondary btn-sm" onclick="copyCurl()">Copy</button>
       </div>
       <div class="instruction-block">
-<code id="curl-example">curl http://127.0.0.1:18080/v1/chat/completions \
+<code id="curl-example">curl http://127.0.0.1:20129/v1/chat/completions \
   -H "Authorization: Bearer &lt;API_KEY&gt;" \
   -H "Content-Type: application/json" \
-  -d '{"model":"<MODEL_ID>","messages":[{"role":"user","content":"Hello!"}],"stream":true}'</code>
+  -d '{"model":"&lt;MODEL_ID&gt;","messages":[{"role":"user","content":"Hello!"}],"stream":true}'</code>
       </div>
     </div>
   </div>
@@ -782,47 +766,18 @@
   </main>
 
   <script>
-    const KEY_STORAGE = 'opapi.sessionKey';
-    let activeKey = "";
+    // This dashboard is local-only and needs no password. It never stores a
+    // credential in browser storage; `/v1` keeps the API key for other clients.
     let chatHistory = [];
     let abortController = null;
     let catalogPoll = null;
     let refreshPoll = null;
 
-    function showLogin(message = '') {
-      activeKey = '';
-      try { sessionStorage.removeItem(KEY_STORAGE); } catch {}
-      clearInterval(catalogPoll);
-      clearTimeout(refreshPoll);
-      if (abortController) abortController.abort();
-      document.getElementById('authenticated-content').hidden = true;
-      document.getElementById('login-panel').hidden = false;
-      document.getElementById('login-status').textContent = message;
-      document.getElementById('server-status').textContent = 'Sign in required';
-      document.getElementById('server-status').className = 'badge-status off';
-      document.getElementById('api-key-input').value = '';
-    }
-
-    function logout() {
-      showLogin('Disconnected. Enter your key to connect again.');
-      clearChat();
-    }
-
     async function apiFetch(path, options = {}) {
       const url = new URL(path, window.location.origin);
       if (url.origin !== window.location.origin) throw new Error('Use this server for API requests.');
-      if (!activeKey) {
-        showLogin('Enter your local API key to continue.');
-        throw new Error('Sign in required.');
-      }
       const headers = new Headers(options.headers);
-      headers.set('Authorization', 'Bearer ' + activeKey);
-      const res = await fetch(url.href, { ...options, headers, cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
-      if (res.status === 401) {
-        showLogin('Your key was rejected. Enter a valid local API key.');
-        throw new Error('Sign in required: the API key was rejected.');
-      }
-      return res;
+      return fetch(url.href, { ...options, headers, cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
     }
 
     function updateCurlExample() {
@@ -835,7 +790,6 @@
     }
 
     function switchTab(btn, name) {
-      if (!activeKey) return;
       document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
       document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
       document.getElementById('tab-' + name).classList.add('active');
@@ -851,48 +805,23 @@
       }
     }
 
-    async function login() {
-      const key = document.getElementById('api-key-input').value.trim();
-      if (!key) return;
-      const button = document.getElementById('login-btn');
-      button.disabled = true;
-      activeKey = key;
-      try {
-        const res = await apiFetch('/api/info');
-        if (!res.ok) throw new Error('Cannot connect to this server. Please try again.');
-        await res.json();
-        try { sessionStorage.setItem(KEY_STORAGE, key); } catch {}
-        document.getElementById('api-key-input').value = '';
-        document.getElementById('login-panel').hidden = true;
-        document.getElementById('authenticated-content').hidden = false;
-        document.getElementById('base-url-display').textContent = window.location.origin + '/v1';
-        updateCurlExample();
-        await loadModels();
-        await loadReadiness();
-        await loadRelayData();
-        await loadProxyData();
-        clearInterval(catalogPoll);
-        if (activeKey) catalogPoll = setInterval(() => {
-          if (!document.hidden && activeKey) {
-            loadModels();
-            loadReadiness();
-          }
-        }, 30000);
-      } catch (err) {
-        showLogin(err.message);
-      } finally {
-        button.disabled = false;
-      }
+    async function bootstrap() {
+      document.getElementById('base-url-display').textContent = window.location.origin + '/v1';
+      updateCurlExample();
+      await loadReadiness();
+      await Promise.all([loadModels(), loadRelayData(), loadProxyData()]);
+      clearInterval(catalogPoll);
+      catalogPoll = setInterval(() => {
+        if (!document.hidden) {
+          loadModels();
+          loadReadiness();
+        }
+      }, 30000);
     }
 
     async function init() {
       document.getElementById('model-select').addEventListener('change', updateCurlExample);
-      let saved = '';
-      try { saved = sessionStorage.getItem(KEY_STORAGE) || ''; } catch {}
-      if (saved) {
-        document.getElementById('api-key-input').value = saved;
-        await login();
-      }
+      await bootstrap();
     }
 
     async function loadReadiness() {
@@ -904,10 +833,8 @@
         badge.textContent = ready ? 'Ready' : 'Degraded';
         badge.className = ready ? 'badge-status' : 'badge-status off';
       } catch {
-        if (activeKey) {
-          document.getElementById('server-status').textContent = 'Unavailable';
-          document.getElementById('server-status').className = 'badge-status off';
-        }
+        document.getElementById('server-status').textContent = 'Unavailable';
+        document.getElementById('server-status').className = 'badge-status off';
       }
     }
 
@@ -924,7 +851,7 @@
       try {
         const [catalogRes, modelsRes] = await Promise.all([
           catalog ? Promise.resolve(null) : apiFetch('/api/catalog'),
-          apiFetch('/v1/models')
+          apiFetch('/api/models')
         ]);
         if ((catalogRes && !catalogRes.ok) || !modelsRes.ok) throw new Error('Model list unavailable.');
         const data = catalog || await catalogRes.json();
@@ -960,15 +887,15 @@
           }
         }
         const timestamp = data.fetchedAt ? new Date(data.fetchedAt).toLocaleString() : 'not yet fetched';
-        const state = data.refreshing ? 'Refreshing' : data.stale ? 'Saved catalog (stale)' : 'Up to date';
+        const state = data.refreshing ? 'Refreshing' : data.stale ? 'Bridge catalog unavailable' : 'Up to date';
         const minutes = Math.max(1, Math.round((data.refreshIntervalMs || 300000) / 60000));
-        document.getElementById('catalog-status').textContent = `${state} · Updated: ${timestamp}. Automatic discovery every ${minutes} minutes.${data.lastError ? ' Last refresh failed; using saved model data.' : ''}`;
+        document.getElementById('catalog-status').textContent = `${state} · Updated: ${timestamp}. Bridge discovery every ${minutes} minutes.${data.lastError ? ' The Bun bridge did not return a catalog; no models are offered.' : ''}`;
         button.disabled = Boolean(data.refreshing);
         updateCurlExample();
         clearTimeout(refreshPoll);
-        if (data.refreshing && activeKey) refreshPoll = setTimeout(() => loadModels(), 2000);
+        if (data.refreshing) refreshPoll = setTimeout(() => loadModels(), 2000);
       } catch (err) {
-        document.getElementById('catalog-status').textContent = activeKey ? 'Model list unavailable. Try refreshing again.' : 'Sign in to load models.';
+        document.getElementById('catalog-status').textContent = 'Model list unavailable. Check the bridge and try refreshing.';
         button.disabled = false;
       }
     }
@@ -986,7 +913,7 @@
         if (!res.ok) throw new Error('Model refresh unavailable.');
         await loadModels(await res.json());
       } catch {
-        document.getElementById('catalog-status').textContent = activeKey ? 'Refresh failed. Try again shortly.' : 'Sign in to refresh models.';
+        document.getElementById('catalog-status').textContent = 'Refresh failed. Check the bridge and try again shortly.';
         button.disabled = false;
       }
     }
@@ -1142,7 +1069,7 @@
           body: JSON.stringify({ enabled })
         });
         await loadProxyData();
-      } catch (err) { if (activeKey) alert(err.message); }
+      } catch (err) { alert(err.message); }
     }
 
     async function submitSaveProxy() {
@@ -1176,7 +1103,7 @@
           body: JSON.stringify({ action: 'toggle', enabled })
         });
         await loadRelayData();
-      } catch (err) { if (activeKey) alert(err.message); }
+      } catch (err) { alert(err.message); }
     }
 
     async function setActiveRelay(url) {
@@ -1187,7 +1114,7 @@
           body: JSON.stringify({ action: 'use', url })
         });
         await loadRelayData();
-      } catch (err) { if (activeKey) alert(err.message); }
+      } catch (err) { alert(err.message); }
     }
 
     async function removeRelay(url) {
@@ -1199,7 +1126,7 @@
           body: JSON.stringify({ action: 'remove', url })
         });
         await loadRelayData();
-      } catch (err) { if (activeKey) alert(err.message); }
+      } catch (err) { alert(err.message); }
     }
 
     async function submitAddRelay() {
@@ -1300,7 +1227,7 @@
       abortController = new AbortController();
 
       try {
-        const res = await apiFetch('/v1/chat/completions', {
+        const res = await apiFetch('/api/chat/completions', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json'
@@ -1403,12 +1330,6 @@
 
     function stopGeneration() {
       if (abortController) abortController.abort();
-    }
-
-    function copyKey() {
-      if (!activeKey) return;
-      navigator.clipboard.writeText(activeKey);
-      alert('Local API key copied to clipboard.');
     }
 
     function copyBaseUrl() {

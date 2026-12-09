@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { installBridge } from '../scripts/install-bridge.mjs';
 import { REQUIRED, MANIFEST, validatePin, ownership, stopOwned, processSnapshot } from '../scripts/bridge-check.mjs';
+import { lifecycleConfig } from '../src/lifecycle.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const CLI = path.join(ROOT, 'src', 'cli.js');
@@ -236,6 +237,28 @@ test('a missing pin explains setup and starts nothing', async (t) => {
   assert.equal(fs.existsSync(path.join(f.state, 'lifecycle.lock')), false);
 });
 
+test('a malformed key profile blocks startup but does not block owned cleanup', async (t) => {
+  const f = await fixture(t);
+  f.install();
+  const profile = path.join(f.dir, 'runtime-config.json');
+  fs.writeFileSync(profile, JSON.stringify({ localApiKey: 'saved-fixture-key' }));
+  f.env.OPAPI_CONFIG_FILE = profile;
+  const started = await runCli(['start', '--json'], f.env);
+  assert.equal(started.code, 0, started.output);
+  const pid = JSON.parse(fs.readFileSync(path.join(f.state, 'opapi.pid'))).pid;
+  fs.writeFileSync(profile, '{"localApiKey":"private-profile-content" broken}');
+  const rejected = await runCli(['start', '--json'], f.env);
+  assert.equal(rejected.code, 1, rejected.output);
+  assert.match(rejected.output, /Invalid JSON in runtime configuration/);
+  assert.doesNotMatch(rejected.output, /private-profile-content/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.state, 'opapi.pid'))).pid, pid);
+  assert.equal(fs.existsSync(path.join(f.state, 'lifecycle.lock')), false);
+  const stopped = await runCli(['stop'], f.env);
+  assert.equal(stopped.code, 0, stopped.output);
+  assert.throws(() => processSnapshot(pid));
+  assert.equal(fs.existsSync(path.join(f.state, 'ofb.pid')), false);
+});
+
 test('foreground run cleans up only the processes it created on SIGINT', async (t) => {
   const f = await fixture(t);
   f.install();
@@ -257,4 +280,30 @@ test('foreground run cleans up only the processes it created on SIGINT', async (
   } finally {
     if (child.exitCode === null) child.kill('SIGKILL');
   }
+});
+
+test('address validation refuses non-loopback hosts and a shared gateway/bridge port', () => {
+  const base = { OPENCODE_BRIDGE_URL: 'http://127.0.0.1:20130/v1', PORT: '20129', HOST: '127.0.0.1' };
+  assert.doesNotThrow(() => lifecycleConfig(base, process.cwd()));
+  assert.throws(() => lifecycleConfig({ ...base, HOST: '0.0.0.0' }, process.cwd()), /loopback/);
+  assert.throws(() => lifecycleConfig({ ...base, HOST: '192.168.1.9' }, process.cwd()), /loopback/);
+  assert.throws(() => lifecycleConfig({ ...base, PORT: '20130' }, process.cwd()), /different loopback ports/);
+  assert.throws(() => lifecycleConfig({ ...base, OPENCODE_BRIDGE_URL: 'http://10.0.0.2:20130/v1' }, process.cwd()), /loopback/);
+});
+
+test('a public port conflict fails startup and leaves the external listener untouched', async (t) => {
+  const f = await fixture(t);
+  f.install();
+  const external = http.createServer((req, res) => { res.end('external'); });
+  await new Promise((resolve) => external.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { external.closeAllConnections(); external.close(resolve); }));
+  f.env.PORT = String(external.address().port);
+  const result = await runCli(['start', '--json'], f.env);
+  assert.notEqual(result.code, 0, result.output);
+  assert.doesNotMatch(result.output, /ready at http/);
+  assert.equal(external.listening, true, 'the non-owned listener must survive');
+  assert.equal(fs.existsSync(path.join(f.state, 'opapi.pid')), false);
+  assert.equal(fs.existsSync(path.join(f.state, 'lifecycle.lock')), false);
+  const probe = await fetch(`http://127.0.0.1:${external.address().port}/`);
+  assert.equal(await probe.text(), 'external');
 });

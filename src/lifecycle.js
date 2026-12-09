@@ -4,6 +4,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { processSnapshot } from '../scripts/bridge-check.mjs';
 import { fileURLToPath } from 'node:url';
+import { resolveRuntimeConfig } from './runtime-config.js';
 import {
   privateDir, writePrivate, validatePin, checkFingerprint, ownership, recordProcess,
   stopOwned, acquireLock, releaseLock, checkBridgeHealth, checkOpapiHealth, bridgeAddress, pause,
@@ -19,15 +20,23 @@ export function lifecycleConfig(env = process.env, cwd = process.cwd()) {
   const root = fs.realpathSync(path.resolve(cwd, env.OPAPI_ROOT || ROOT));
   const stateDir = path.resolve(cwd, env.OPAPI_STATE_DIR || path.join(os.homedir(), '.opencode-to-api', 'run'));
   const bridgeEntry = path.resolve(cwd, env.OPENCODE_BRIDGE_ENTRY || path.join(env.OPENCODE_BRIDGE_DIR || path.join(os.homedir(), '.opencode-to-api', 'bridge'), 'server.js'));
-  const bridgeUrl = env.OPENCODE_BRIDGE_URL || 'http://127.0.0.1:20129/v1';
+  const bridgeUrl = env.OPENCODE_BRIDGE_URL || 'http://127.0.0.1:20130/v1';
   bridgeAddress(bridgeUrl);
+  const bridge = new URL(bridgeUrl);
+  const host = env.HOST || env.BANSOS_HOST || '127.0.0.1';
+  // The dashboard is intentionally unauthenticated, so neither process may be
+  // exposed beyond this device. The two servers also need distinct ports.
+  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(host).toLowerCase())) throw new Error('HOST must be a loopback address because the dashboard has no login');
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(bridge.hostname)) throw new Error('OPENCODE_BRIDGE_URL must use a loopback host');
+  const apiPort = Number(env.PORT || env.BANSOS_PORT || 20129);
+  if (apiPort === Number(bridge.port || 80)) throw new Error('Gateway and Bun bridge must listen on different loopback ports');
   const bridgeTimeout = number(env.BRIDGE_TIMEOUT_MS, 3000, 'BRIDGE_TIMEOUT_MS');
   const checkTimeout = Math.max(number(env.OPAPI_CHECK_TIMEOUT_MS, 5000, 'OPAPI_CHECK_TIMEOUT_MS'), bridgeTimeout + 2000);
   return {
     root, stateDir, bridgeEntry, bridgeUrl, bridgeTimeout, checkTimeout,
     startTimeout: number(env.OPAPI_START_TIMEOUT_MS, 45000, 'OPAPI_START_TIMEOUT_MS'),
     apiEntry: path.join(root, 'src', 'index.js'), node: env.OPAPI_NODE_BIN || process.execPath,
-    env: { ...env, ...(env.DATA_DIR ? { DATA_DIR: path.resolve(cwd, env.DATA_DIR) } : {}), ...(env.BANSOS_DATA_DIR ? { BANSOS_DATA_DIR: path.resolve(cwd, env.BANSOS_DATA_DIR) } : {}), OPAPI_ROOT: root, OPAPI_STATE_DIR: stateDir, OPENCODE_BRIDGE_ENTRY: bridgeEntry, OPENCODE_BRIDGE_URL: bridgeUrl },
+    env: { ...env, ...(env.OPAPI_CONFIG_FILE?.trim() ? { OPAPI_CONFIG_FILE: path.resolve(cwd, env.OPAPI_CONFIG_FILE) } : {}), ...(env.DATA_DIR ? { DATA_DIR: path.resolve(cwd, env.DATA_DIR) } : {}), ...(env.BANSOS_DATA_DIR ? { BANSOS_DATA_DIR: path.resolve(cwd, env.BANSOS_DATA_DIR) } : {}), OPAPI_ROOT: root, OPAPI_STATE_DIR: stateDir, OPENCODE_BRIDGE_ENTRY: bridgeEntry, OPENCODE_BRIDGE_URL: bridgeUrl },
   };
 }
 export function findBun(env = process.env) {
@@ -124,6 +133,8 @@ export async function startServices(cfg = lifecycleConfig(), { signal } = {}) {
   const deadline = Date.now() + cfg.startTimeout;
   try {
     checkAbort(signal);
+    const runtime = resolveRuntimeConfig({ env: cfg.env, cwd: cfg.root });
+    const apiEnv = { ...cfg.env, LOCAL_API_KEY: runtime.localApiKey, ...(runtime.configExists ? { OPAPI_CONFIG_FILE: runtime.configFile } : {}) };
     const file = files(cfg);
     const apiOwn = usableRecord(file.api, cfg.apiEntry);
     const bridgeOwn = usableRecord(file.bridge, cfg.bridgeEntry);
@@ -161,7 +172,7 @@ export async function startServices(cfg = lifecycleConfig(), { signal } = {}) {
       for (const info of created) info.child.unref();
       return { url: apiOwn.record.url, health, created, reused: true };
     }
-    const info = spawnChild(cfg, cfg.node, cfg.apiEntry, { ...cfg.env, OPENCODE_BRIDGE_VERSION: pin.version }, 'opapi', true); created.push(info);
+    const info = spawnChild(cfg, cfg.node, cfg.apiEntry, { ...apiEnv, OPENCODE_BRIDGE_VERSION: pin.version }, 'opapi', true); created.push(info);
     await remember(info);
     const health = await waitFor(async ms => {
       if (info.error) throw info.error;

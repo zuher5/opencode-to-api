@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Internal HTTP process. Public commands enter through cli.js/lifecycle.js.
-import { config } from './config.js';
+import { config, isLoopbackHost } from './config.js';
 import { log } from './utils/logger.js';
 import { initLocalAuth } from './auth/local-auth.js';
 import { initCatalog, getRegistrySnapshot, stopCatalogRefresh } from './catalog/discovery.js';
@@ -10,10 +10,13 @@ import { startServer, stopServer } from './server.js';
 import { setTimeout as pause } from 'node:timers/promises';
 
 async function main() {
+  if (!isLoopbackHost(config.host)) throw new Error('The dashboard has no login, so HOST must be a loopback address (127.0.0.1, localhost, or ::1)');
+  const bridgePort = Number(new URL(config.opencodeBridgeUrl).port || 80);
+  if (Number(config.port) === bridgePort) throw new Error('The gateway and the Bun bridge must listen on different loopback ports');
   initLocalAuth();
   const bridge = await checkBridge();
   if (!bridge.ready) throw new Error(`${bridge.reason}. Use opapi to start and manage the Bun dependency.`);
-  await initCatalog(); // A usable saved catalog serves while refresh runs.
+  await initCatalog(); // A saved bridge snapshot serves only until the first refresh.
   let server;
   let shuttingDown = false;
   const shutdown = async () => {
@@ -37,14 +40,14 @@ async function main() {
     do {
       ready = await getReadiness();
       if (ready.status === 'ready') break;
-      if (!getRegistrySnapshot().refreshing && !ready.catalog.ready) throw new Error('No routable OpenCode models are available after catalog refresh');
+      if (!getRegistrySnapshot().refreshing && !ready.catalog.ready) throw new Error('No routable models were advertised by the Bun bridge');
       if (shuttingDown) return;
       await pause(150);
     } while (Date.now() < deadline);
     if (ready.status !== 'ready') throw new Error('Startup readiness deadline exceeded');
     console.log(`opencode-to-api ready at ${url}`);
-    console.log(`Dashboard: ${url}/ | API: ${url}/v1 | Readiness: ${url}/health/ready`);
-    console.log(`Active models: ${ready.catalog.modelsCount}; authentication uses your configured LOCAL_API_KEY.`);
+    console.log(`Dashboard: ${url}/ (local, no login) | API: ${url}/v1 | Readiness: ${url}/health/ready`);
+    console.log(`Active models: ${ready.catalog.modelsCount}; /v1 requires the configured LOCAL_API_KEY.`);
   } catch (error) {
     await shutdown();
     process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal);

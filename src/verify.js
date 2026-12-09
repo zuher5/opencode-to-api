@@ -6,11 +6,12 @@
  */
 import http from "node:http";
 import { pathToFileURL } from "node:url";
+import { resolveRuntimeConfig } from "./runtime-config.js";
 
-let ACTIVE_PORT = parseInt(process.env.PORT || "18080", 10);
+let ACTIVE_PORT = parseInt(process.env.PORT || "20129", 10);
 const RAW_HOST = process.env.HOST || "127.0.0.1";
 const HOST = RAW_HOST === "0.0.0.0" || RAW_HOST === "::" ? "127.0.0.1" : RAW_HOST;
-const API_KEY = process.env.LOCAL_API_KEY || process.env.BANSOS_API_KEY || process.env.OPENAI_API_KEY || "sk-2004";
+const API_KEY = resolveRuntimeConfig().localApiKey;
 const QUICK = process.argv.includes("--quick");
 
 function getBaseUrl() {
@@ -22,7 +23,7 @@ export async function detectActivePort() {
     ACTIVE_PORT = parseInt(process.env.PORT, 10);
     return ACTIVE_PORT;
   }
-  for (let p = 18080; p <= 18100; p++) {
+  for (let p = 20129; p <= 20139; p++) {
     try {
       const res = await fetch(`http://${HOST.includes(":") ? `[${HOST}]` : HOST}:${p}/health`, {
         signal: AbortSignal.timeout(600),

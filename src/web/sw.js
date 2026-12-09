@@ -1,7 +1,7 @@
 // opencode-to-api Service Worker
 // Provides offline caching for the Web GUI
 
-const CACHE_NAME = 'opapi-v1.8.0-auth';
+const CACHE_NAME = 'opapi-v1.9.0-local';
 const STATIC_ASSETS = [
   '/',
   '/gui',

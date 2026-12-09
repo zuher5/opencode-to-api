@@ -4,7 +4,7 @@ import http from 'node:http';
 import { createServer, stopServer } from '../src/server.js';
 import { config } from '../src/config.js';
 import { getLocalApiKey } from '../src/auth/local-auth.js';
-import { getRegistrySnapshot } from '../src/catalog/discovery.js';
+import { getRegistrySnapshot, refreshCatalogCache } from '../src/catalog/discovery.js';
 import { upstreamHealth } from '../src/proxy/upstream-health.js';
 
 const completion = { id: 'chatcmpl-contract', object: 'chat.completion', created: 1, model: 'big-pickle', choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } };
@@ -46,6 +46,8 @@ test('Bun bridge chat contract, readiness, cancellation and stream failures', as
   const original = { bridge: config.opencodeBridgeUrl, timeout: config.timeoutMs };
   config.opencodeBridgeUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
   config.timeoutMs = 4000;
+  // Seed the bridge-only catalog from the fixture before readiness is judged.
+  await refreshCatalogCache();
   const app = createServer();
   await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.address().port}`;

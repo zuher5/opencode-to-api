@@ -16,6 +16,15 @@ const webDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web');
 const methods = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
 let cachedHtml;
 
+// The personal dashboard is deliberately unauthenticated, so it is restricted
+// to requests that physically arrive over the loopback interface. `/v1/*`
+// keeps the permanent API key for external clients.
+const LOOPBACK = new Set(['127.0.0.1', '::1']);
+function isLoopbackRequest(req) {
+  const address = String(req.socket?.remoteAddress ?? '').replace(/^::ffff:/, '');
+  return LOOPBACK.has(address);
+}
+
 function sendJson(res, status, value, cors = false) {
   const body = JSON.stringify(value);
   res.writeHead(status, {
@@ -38,8 +47,7 @@ function adminRequestError(req) {
   return null;
 }
 
-function publicRelayDetails() {
-  const details = getRelayDetails();
+function publicRelayDetails() {  const details = getRelayDetails();
   const cleanUrl = value => {
     try { const url = new URL(value); url.username = ''; url.password = ''; url.search = ''; url.hash = ''; return url.href.replace(/\/$/, ''); }
     catch { return ''; }
@@ -64,6 +72,7 @@ async function adminRoute(pathname, req, res) {
     status: 'ok', uptime: process.uptime(), modelsCount: getAliveCatalog().length,
     catalog: getRegistrySnapshot(), relay: publicRelayDetails(), cooldowns: upstreamHealth.snapshot(),
   });
+  if (method === 'GET' && pathname === '/api/models') return sendJson(res, 200, { object: 'list', data: getAliveCatalog().map(modelJson) });
   if (method === 'GET' && pathname === '/api/catalog') return sendJson(res, 200, getRegistrySnapshot());
   if (method === 'GET' && pathname === '/api/relay') return sendJson(res, 200, publicRelayDetails());
   if (method === 'GET' && pathname === '/api/proxy') return sendJson(res, 200, getProxyDetails());
@@ -114,6 +123,7 @@ export async function handleRequest(req, res) {
   res.setHeader('x-content-type-options', 'nosniff');
   if (method === 'OPTIONS') {
     if (pathname.startsWith('/api/')) {
+      if (!isLoopbackRequest(req)) return sendJsonError(res, 403, 'Dashboard requests must arrive over loopback', 'invalid_request_error', 'loopback_required');
       const denied = adminRequestError({ ...req, method: 'OPTIONS' });
       if (denied) return sendJsonError(res, 403, denied, 'invalid_request_error', 'admin_origin_forbidden');
     }
@@ -144,15 +154,19 @@ export async function handleRequest(req, res) {
       return res.end(body);
     } catch { return sendJsonError(res, 404, 'Web asset not found', 'not_found'); }
   }
-  if (pathname.startsWith('/api/') || pathname === '/v1' || pathname.startsWith('/v1/')) {
-    const auth = validateLocalAuth(req);
-    if (!auth.valid) return sendJsonError(res, 401, auth.message, 'authentication_error', 'invalid_api_key');
-  }
   if (pathname.startsWith('/api/')) {
+    // Dashboard routes never require the API key, but only loopback requests
+    // may reach them. Browser writes must still be same-origin and JSON.
+    if (!isLoopbackRequest(req)) return sendJsonError(res, 403, 'Dashboard requests must arrive over loopback', 'invalid_request_error', 'loopback_required');
     const denied = adminRequestError(req);
     if (denied) return sendJsonError(res, 403, denied, 'invalid_request_error', 'admin_origin_forbidden');
     res.setHeader('cache-control', 'no-store');
+    if (method === 'POST' && pathname === '/api/chat/completions') return handleChat(req, res);
     return adminRoute(pathname, req, res);
+  }
+  if (pathname === '/v1' || pathname.startsWith('/v1/')) {
+    const auth = validateLocalAuth(req);
+    if (!auth.valid) return sendJsonError(res, 401, auth.message, 'authentication_error', 'invalid_api_key');
   }
   if (method === 'GET' && pathname === '/v1/status') return sendJson(res, 200, {
     status: 'active', models: getAliveCatalog().map(m => ({ ...modelJson(m), name: m.name, source: m.source })),

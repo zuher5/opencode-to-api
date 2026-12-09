@@ -1,7 +1,7 @@
 {
   "name": "opencode-to-api",
-  "version": "1.8.0",
-  "description": "Standalone OpenAI-compatible API server powered by OpenCode Zen and KiloCode Gateway",
+  "version": "1.9.0",
+  "description": "Standalone local OpenAI-compatible gateway backed by the OpenCode free Bun bridge",
   "type": "module",
   "main": "src/index.js",
   "bin": {

@@ -191,75 +191,92 @@ test("Verify CLI - CLI transport authenticates and parses streamed chat against 
   assert.match(stdout, /one chat route passed/);
 });
 
+function stubElement() {
+  const element = {
+    value: "", textContent: "", hidden: false, innerHTML: "", style: {}, options: [],
+    appendChild(child) { if (this === select) this.options.push(child); return child; },
+    insertBefore(child) { if (this === select) this.options.unshift(child); return child; },
+    addEventListener() {}, querySelector() { return stubElement(); }, classList: { add() {}, remove() {} },
+  };
+  return element;
+}
+
+let select;
 async function dashboard(fetchImpl) {
   const html = await readFile(new URL("../src/web/index.html", import.meta.url), "utf8");
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   const elements = new Map();
-  const storage = new Map();
+  select = stubElement();
   const context = vm.createContext({
-    URL, Headers, AbortController, console,
-    window: { location: { origin: "http://localhost:18080" } },
-    document: { getElementById: (id) => {
-      if (!elements.has(id)) elements.set(id, { value: "", textContent: "", hidden: false, addEventListener() {} });
-      return elements.get(id);
-    } },
-    sessionStorage: {
-      getItem: (key) => storage.get(key) || null,
-      setItem: (key, value) => storage.set(key, value),
-      removeItem: (key) => storage.delete(key),
+    URL, Headers, AbortController, Response, console, JSON, Map, Math, Number, String, Date, Error,
+    window: { location: { origin: "http://127.0.0.1:20129" } },
+    document: {
+      hidden: false,
+      getElementById: (id) => {
+        if (id === "model-select") return select;
+        if (!elements.has(id)) elements.set(id, stubElement());
+        return elements.get(id);
+      },
+      createElement: () => stubElement(),
+      querySelectorAll: () => [],
     },
-    clearInterval() {}, clearTimeout() {}, fetch: fetchImpl,
+    setInterval() { return 1; }, clearInterval() {}, setTimeout() { return 1; }, clearTimeout() {}, fetch: fetchImpl,
   });
   new vm.Script(scripts.at(-1)[1]).runInContext(context);
-  return { context, elements, storage };
+  // Let the bootstrap promise chain resolve without waiting on timers.
+  for (let i = 0; i < 6; i++) await new Promise((resolve) => setImmediate(resolve));
+  return { context, elements, html, script: scripts.at(-1)[1] };
 }
 
-test("Dashboard - no unauthenticated bootstrap and all API calls share tab credentials", async () => {
+test("Dashboard - opens directly, fetches dashboard routes and never sends a credential", async () => {
   const calls = [];
-  const { context } = await dashboard(async (url, options) => {
-    calls.push({ url, options });
-    return new Response("{}", { status: 200 });
+  const { html, script } = await dashboard(async (url, options) => {
+    const path = new URL(url).pathname;
+    calls.push({ path, options });
+    const body = path === "/health/ready" ? { status: "ready", dependencies: { opencode: { ready: true } } }
+      : path === "/api/catalog" ? { models: [{ id: "m1", name: "M1" }], fetchedAt: 1, refreshIntervalMs: 300000, stale: false, refreshing: false }
+        : path === "/api/models" ? { object: "list", data: [{ id: "m1", status: "unverified" }] }
+          : path === "/api/relay" ? { enabled: false, hits: 0, relays: [] }
+            : path === "/api/proxy" ? { enabled: false }
+              : {};
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   });
-  assert.equal(calls.length, 0, "opening the dashboard without a saved key makes no API calls");
-  vm.runInContext('activeKey = "user-entered-key"', context);
-  for (const path of ["/api/info", "/api/relay", "/api/proxy", "/api/catalog", "/api/catalog/refresh", "/v1/models", "/v1/chat/completions"]) {
-    await vm.runInContext(`apiFetch(${JSON.stringify(path)})`, context);
-  }
-  assert.equal(calls.length, 7);
+  assert.ok(calls.some((call) => call.path === "/health/ready"));
+  assert.ok(calls.some((call) => call.path === "/api/models"), "models come from the local dashboard route");
+  assert.ok(calls.some((call) => call.path === "/api/relay"));
+  assert.ok(calls.some((call) => call.path === "/api/proxy"));
+  assert.equal(calls.some((call) => call.path.startsWith("/v1/")), false, "the browser never calls the keyed API directly");
   for (const { options } of calls) {
-    assert.equal(options.headers.get("Authorization"), "Bearer user-entered-key");
+    assert.equal(options.headers.has("Authorization"), false);
     assert.equal(options.cache, "no-store");
     assert.equal(options.credentials, "same-origin");
     assert.equal(options.redirect, "error");
   }
-  await assert.rejects(vm.runInContext('apiFetch("https://external.example/api/info")', context), /Use this server/);
-  assert.equal(calls.length, 7, "the session credential is never sent to another origin");
+  for (const removed of ["login-panel", "api-key-input", "sessionStorage", "local-key-display", "activeKey"]) {
+    assert.equal(html.includes(removed), false, removed);
+  }
+  assert.ok(!/\bsessionStorage\b|\blocalStorage\b/.test(script), "no browser credential storage");
 });
 
-test("Dashboard - a 401 clears tab credentials and restores the password login", async () => {
-  const { context, elements, storage } = await dashboard(async () => new Response("{}", { status: 401 }));
-  vm.runInContext('activeKey = "expired-key"; sessionStorage.setItem(KEY_STORAGE, activeKey)', context);
-  await assert.rejects(vm.runInContext('apiFetch("/api/catalog")', context), /key was rejected/);
-  assert.equal(storage.size, 0);
-  assert.equal(elements.get("authenticated-content").hidden, true);
-  assert.equal(elements.get("login-panel").hidden, false);
-  assert.match(elements.get("login-status").textContent, /key was rejected/);
-  assert.equal(vm.runInContext("activeKey", context), "");
+test("Dashboard - a rejected dashboard request is a normal error, not a login form", async () => {
+  const { html } = await dashboard(async () => new Response("{}", { status: 401 }));
+  assert.equal(html.includes('id="login-panel"'), false);
+  assert.equal(html.includes("apiFetch('/v1/"), false);
 });
 
-test("Service worker - never intercepts authenticated requests or API/readiness responses", async () => {
+test("Service worker - never intercepts dashboard, API or readiness responses", async () => {
   const code = await readFile(new URL("../src/web/sw.js", import.meta.url), "utf8");
   const handlers = new Map();
   const context = vm.createContext({
     URL,
-    self: { location: { origin: "http://localhost:18080" }, addEventListener: (event, handler) => handlers.set(event, handler) },
+    self: { location: { origin: "http://127.0.0.1:20129" }, addEventListener: (event, handler) => handlers.set(event, handler) },
   });
   new vm.Script(code).runInContext(context);
-  for (const path of ["/api/info", "/api/catalog", "/v1/models", "/health/ready", "/?key=secret", "/unlisted"]) {
-    handlers.get("fetch")({ request: new Request("http://localhost:18080" + path), respondWith() { assert.fail(`must bypass cache: ${path}`); } });
+  for (const path of ["/api/info", "/api/models", "/api/chat/completions", "/v1/models", "/health/ready", "/?key=secret", "/unlisted"]) {
+    handlers.get("fetch")({ request: new Request("http://127.0.0.1:20129" + path), respondWith() { assert.fail(`must bypass cache: ${path}`); } });
   }
   handlers.get("fetch")({
-    request: new Request("http://localhost:18080/", { headers: { Authorization: "Bearer secret" } }),
+    request: new Request("http://127.0.0.1:20129/", { headers: { Authorization: "Bearer secret" } }),
     respondWith() { assert.fail("requests carrying a key must bypass cache even for the public shell"); },
   });
 });

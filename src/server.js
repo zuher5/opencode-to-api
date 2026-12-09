@@ -36,6 +36,12 @@ export function startServer(basePort = config.port) {
       }
       server.off("listening", onListening);
       server.off("error", onError);
+      if (err.code === "EADDRINUSE") {
+        // The published dashboard/API address is part of the contract. A silent
+        // move would break clients, bookmarks and the Termux shortcut.
+        reject(new Error(`Port ${port} is already in use; refusing to switch addresses`));
+        return;
+      }
       reject(err);
     };
 

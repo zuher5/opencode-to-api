@@ -5,16 +5,14 @@ import { startServer, stopServer } from "../src/server.js";
 import { getLocalApiKey } from "../src/auth/local-auth.js";
 import { config } from "../src/config.js";
 import { setRelayEnabled, getRelayStats } from "../src/proxy/relay.js";
+import { seedBridgeCatalog } from "./setup.js";
 
 test("Mock Upstream - Chat completions end-to-end tests", async (t) => {
-  // 1. Create Mock Upstream Server
+  // The catalog is bridge-only, so the fixture seeds the exact advertised set.
+  seedBridgeCatalog(["big-pickle"]);
+
   const mockUpstream = http.createServer((req, res) => {
-    if (
-      req.url === "/api/gateway/chat/completions" ||
-      req.url?.includes("/inference/v1/chat/completions") ||
-      req.url?.includes("/zen/v1/chat/completions")
-    ) {
-      const isStream = req.headers["accept"] === "text/event-stream" || true;
+    if (req.url?.includes("/chat/completions")) {
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
@@ -30,73 +28,53 @@ test("Mock Upstream - Chat completions end-to-end tests", async (t) => {
     res.end();
   });
 
-  await new Promise((resolve) => mockUpstream.listen(18995, "127.0.0.1", resolve));
+  await new Promise((resolve) => mockUpstream.listen(0, "127.0.0.1", resolve));
 
-  // Point config to mock upstream
-  const originalKilo = config.kiloChatUrl;
-  const originalZen = config.upstreamOpenCode;
-  const originalInference = config.upstreamOpenCodeInference;
   const originalBridge = config.opencodeBridgeUrl;
-  config.kiloChatUrl = "http://127.0.0.1:18995/api/gateway/chat/completions";
-  config.upstreamOpenCode = "http://127.0.0.1:18995";
-  config.upstreamOpenCodeInference = "http://127.0.0.1:18995/inference/v1";
-  config.opencodeBridgeUrl = "http://127.0.0.1:18995/inference/v1";
-
-  // Hermetic: never route through a persisted relay, and use a model that is
-  // both curated and present in the live upstream catalog so the discovery
-  // cache cannot filter it out.
+  config.opencodeBridgeUrl = `http://127.0.0.1:${mockUpstream.address().port}/inference/v1`;
   const relayWasEnabled = getRelayStats().enabled;
   setRelayEnabled(false);
 
-  // 2. Start Test Server
-  const { server, port, host } = await startServer(18991);
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  const { server, host } = await startServer(port);
   const baseUrl = `http://${host}:${port}`;
   const apiKey = getLocalApiKey();
 
   t.after(async () => {
     await stopServer(server);
     await new Promise((resolve) => mockUpstream.close(resolve));
-    config.kiloChatUrl = originalKilo;
-    config.upstreamOpenCode = originalZen;
-    config.upstreamOpenCodeInference = originalInference;
     config.opencodeBridgeUrl = originalBridge;
     setRelayEnabled(relayWasEnabled);
   });
 
-  // Test Non-streaming request to Kilo model
   const nonStreamRes = await fetch(`${baseUrl}/v1/chat/completions`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "kilo-auto/free",
-      messages: [{ role: "user", content: "Test non-stream" }],
-      stream: false,
-    }),
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "big-pickle", messages: [{ role: "user", content: "Test non-stream" }], stream: false }),
   });
-
   assert.equal(nonStreamRes.status, 200);
   const nonStreamData = await nonStreamRes.json();
   assert.equal(nonStreamData.object, "chat.completion");
   assert.equal(nonStreamData.choices[0].message.content, "Mocked Response");
   assert.equal(nonStreamData.choices[0].finish_reason, "stop");
 
-  // Test Streaming request to OpenCode model
+  // Dashboard chat uses the same handler without a key on loopback.
+  const dashboardRes = await fetch(`${baseUrl}/api/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "big-pickle", messages: [{ role: "user", content: "Dashboard" }], stream: false }),
+  });
+  assert.equal(dashboardRes.status, 200);
+  assert.equal((await dashboardRes.json()).choices[0].message.content, "Mocked Response");
+
   const streamRes = await fetch(`${baseUrl}/v1/chat/completions`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "big-pickle",
-      messages: [{ role: "user", content: "Test stream" }],
-      stream: true,
-    }),
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "big-pickle", messages: [{ role: "user", content: "Test stream" }], stream: true }),
   });
-
   assert.equal(streamRes.status, 200);
   assert.ok(streamRes.headers.get("content-type")?.includes("text/event-stream"));
   const text = await streamRes.text();

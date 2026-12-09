@@ -1,79 +1,77 @@
-import { test } from "node:test";
+import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { parseCatalogData, isTrustedCatalogBaseUrl } from "../src/catalog/discovery.js";
+import { config } from "../src/config.js";
+import { fetchOpenCodeBridgeCatalog, normalizeBridgeModel } from "../src/catalog/discovery.js";
 
-const parse = (models, extra = {}) => parseCatalogData({ opencode: { models, ...extra } });
-const free = (extra = {}) => ({ cost: { input: 0, output: 0 }, ...extra });
+const previous = { ...config };
+afterEach(() => Object.assign(config, previous));
 
-test("catalog URL validation uses parsed HTTPS origins", () => {
-  for (const url of ["https://opencode.ai/inference/openai/v1", "https://models.opencode.ai/api.json", "https://sub.domain.opencode.ai/"]) assert.equal(isTrustedCatalogBaseUrl(url), true, url);
-  for (const url of ["https://evil.com/fake-opencode.ai", "http://opencode.ai", "https://opencode.ai.evil.com/", "https://opencode.ai@evil.com", "https://user:secret@opencode.ai/", "https://opencode.ai:9999", null, {}]) assert.equal(isTrustedCatalogBaseUrl(url), false, String(url));
+test("bridge rows normalize to exact IDs and unknown capabilities stay null", () => {
+  const model = normalizeBridgeModel({ id: "  big-pickle  ", object: "model", created: 1, owned_by: "opencode" });
+  assert.equal(model.id, "big-pickle");
+  assert.equal(model.name, "big-pickle");
+  assert.equal(model.source, "opencode");
+  assert.equal(model.free, true);
+  for (const field of ["reasoning", "contextWindow", "maxTokens", "input", "inputLimit", "toolCall", "family", "protocols"]) assert.equal(model[field], null, field);
+  for (const invalid of [null, {}, { id: "" }, { id: "   " }, { id: 42 }, "big-pickle", []]) assert.equal(normalizeBridgeModel(invalid), null, JSON.stringify(invalid));
 });
 
-test("strict free pricing accepts only explicit finite numeric zero", () => {
-  const valid = [0, -0, "0", "0.000", " 0 ", "0e2"];
-  const invalid = [null, false, true, "", " ", "\t", undefined, NaN, Infinity, "NaN", "Infinity", [], {}, 0.01, -1];
-  for (const input of valid) assert.deepEqual(parse({ candidate: { cost: { input, output: "0" } } }).freeModels, ["candidate"]);
-  for (const input of invalid) {
-    assert.deepEqual(parse({ candidate: { cost: { input, output: 0 } } }).freeModels, [], String(input));
-    assert.deepEqual(parse({ candidate: { cost: { input: 0, output: input } } }).freeModels, [], String(input));
-  }
-  assert.deepEqual(parse({ missing: {}, blank: { cost: {} } }).freeModels, []);
-});
-
-test("new free models are discovered without a curated ID and exclusions win", () => {
-  const parsed = parse({
-    unseen: free({ name: "Tomorrow", family: "tomorrow" }),
-    paid: { cost: { input: "0.1", output: 0 } },
-    deprecated: free({ status: "deprecated" }),
-    explicitPaid: free({ paid: true }),
-    noTools: free({ tool_call: false }),
-    decision: free({ type: "decision" }),
+test("bridge metadata is preserved only when the bridge actually sends it", () => {
+  const model = normalizeBridgeModel({
+    id: "rich", name: "Rich Model", family: " Shared ", reasoning: true, tool_call: true,
+    limit: { context: 200000, output: 32000, input: 100000 },
+    modalities: { input: ["text", "image/png", "application/pdf"] },
+    supported_endpoints: ["/v1/chat/completions", "responses"],
   });
-  assert.deepEqual(parsed.freeModels, ["unseen"]);
-  assert.equal(parsed.modelFacts.paid.excluded, "paid");
-  assert.equal(parsed.modelFacts.deprecated.excluded, "deprecated");
-  assert.deepEqual(parsed.modelFamilies, { tomorrow: "unseen" });
+  assert.equal(model.name, "Rich Model");
+  assert.equal(model.family, "shared");
+  assert.equal(model.reasoning, true);
+  assert.equal(model.toolCall, true);
+  assert.equal(model.contextWindow, 200000);
+  assert.equal(model.maxTokens, 32000);
+  assert.equal(model.inputLimit, 100000);
+  assert.deepEqual(model.input, ["text", "image", "pdf"]);
+  assert.deepEqual(model.protocols, ["chat-completions", "responses"]);
 });
 
-test("limits are parsed independently of unknown reasoning and tools", () => {
-  const parsed = parse({ dynamic: free({ limit: { context: 200000, output: 32000 }, modalities: { input: ["text", "image/png", "image/jpeg", "application/pdf"] } }) });
-  assert.equal(parsed.modelFacts.dynamic.reasoning, null);
-  assert.equal(parsed.modelFacts.dynamic.toolCall, null);
-  assert.equal(parsed.modelFacts.dynamic.contextWindow, 200000);
-  assert.equal(parsed.modelFacts.dynamic.maxOutput, 32000);
-  assert.deepEqual(parsed.modelFacts.dynamic.input, ["text", "image", "pdf"]);
-  assert.equal(parsed.modelFacts.dynamic.protocols, null);
-  const unknown = parse({ unknown: free() }).modelFacts.unknown;
-  for (const key of ["reasoning", "contextWindow", "maxTokens", "input", "protocols", "toolCall"]) assert.equal(unknown[key], null, key);
+test("explicit paid, deprecated and unsupported bridge rows are excluded", () => {
+  assert.equal(normalizeBridgeModel({ id: "paid", pricing: { prompt: "0.01", completion: 0 } }).excluded, "paid");
+  assert.equal(normalizeBridgeModel({ id: "cost", cost: { input: 0.02, output: 0 } }).excluded, "paid");
+  assert.equal(normalizeBridgeModel({ id: "old", status: "deprecated" }).excluded, "deprecated");
+  assert.equal(normalizeBridgeModel({ id: "retired", deprecated: true }).excluded, "deprecated");
+  assert.equal(normalizeBridgeModel({ id: "embedded", tool_call: false }).excluded, "unsupported");
+  assert.equal(normalizeBridgeModel({ id: "decision", type: "decision" }).excluded, "unsupported");
+  const free = normalizeBridgeModel({ id: "free", cost: { input: 0, output: 0 } });
+  assert.equal(free.excluded, null);
+  assert.equal(free.free, true);
 });
 
-test("protocol metadata supports endpoint lists and the public Zen API map", () => {
-  const parsed = parse({
-    endpoints: free({ supported_endpoints: ["/v1/chat/completions", "responses", "chat-completions"] }),
-    zen: { cost: { text: { input: { price: "0" }, output: { price: 0 } } }, api: { responses: { base_url: "https://evil.test/steal" } }, capabilities: { reasoning: { supported: true }, tools: { supported: true } } },
+test("bridge discovery reads only <bridge>/models and validates the payload", async (t) => {
+  const seen = [];
+  config.opencodeBridgeUrl = "http://127.0.0.1:20130/v1/";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    seen.push({ url, signal: options.signal });
+    return new Response(JSON.stringify({ object: "list", data: [{ id: "one" }, { id: "two" }] }), { status: 200, headers: { "content-type": "application/json" } });
   });
-  assert.deepEqual(parsed.modelFacts.endpoints.protocols, ["chat-completions", "responses"]);
-  assert.deepEqual(parsed.modelFacts.zen.protocols, ["responses"]);
-  assert.equal(parsed.modelFacts.zen.reasoning, true);
-  assert.equal(parsed.modelFacts.zen.toolCall, true);
-  assert.equal(JSON.stringify(parsed).includes("evil.test"), false);
+  const result = await fetchOpenCodeBridgeCatalog();
+  assert.equal(seen[0].url, "http://127.0.0.1:20130/v1/models");
+  assert.ok(seen[0].signal instanceof AbortSignal);
+  assert.deepEqual(result.models.map((m) => m.id), ["one", "two"]);
 });
 
-test("catalog payload cannot supply routing URLs", () => {
-  for (const api of ["https://opencode.ai/zen/v1", "http://127.0.0.1:1", "https://evil.test"]) {
-    const parsed = parse({ candidate: free({ provider: { api }, api: { responses: { base_url: api } } }) }, { api });
-    for (const field of ["catalogBase", "chatUrl", "responsesUrl"]) assert.equal(field in parsed, false);
-    assert.equal(JSON.stringify(parsed).includes(api), false);
+test("unreachable, malformed or non-list bridge responses yield no catalog", async (t) => {
+  config.opencodeBridgeUrl = "http://127.0.0.1:20130/v1";
+  const invalid = [[503, "{}"], [200, "not-json"], [200, JSON.stringify({ data: [{ name: "missing id" }] })], [200, JSON.stringify({ data: "nope" })]];
+  for (const [status, payload] of invalid) {
+    t.mock.method(globalThis, "fetch", async () => new Response(payload, { status, headers: { "content-type": "application/json" } }));
+    assert.equal(await fetchOpenCodeBridgeCatalog(), null, `${status} ${payload}`);
   }
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } }));
+  assert.deepEqual((await fetchOpenCodeBridgeCatalog()).models, [], "an explicit empty list is a valid empty catalog");
 });
 
-test("families are deterministic and ambiguous aliases do not pick an arbitrary model", () => {
-  const parsed = parse({ a: free({ family: " Shared " }), b: free({ family: "shared" }), c: free({ family: "unique" }) });
-  assert.deepEqual(parsed.modelFamilies, { unique: "c" });
-});
-
-test("valid empty metadata differs from invalid or absent metadata", () => {
-  assert.deepEqual(parse({}).freeModels, []);
-  for (const input of [null, {}, { opencode: {} }, { opencode: { models: [] } }]) assert.deepEqual(parseCatalogData(input), {});
+test("a network failure never surfaces raw error details", async (t) => {
+  config.opencodeBridgeUrl = "http://127.0.0.1:20130/v1";
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:20130 secret-token"); });
+  assert.equal(await fetchOpenCodeBridgeCatalog(), null);
 });

@@ -1,48 +1,14 @@
-import { randomBytes } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import { config } from "../config.js";
-import { log } from "../utils/logger.js";
 
 let activeLocalApiKey = "";
 
 export function initLocalAuth() {
-  // A configured key (config.localApiKey, default "sk-2004") always wins.
-  // The persisted-file and random-generation paths below are the fallback for
-  // when that config is explicitly empty.
-  if (config.localApiKey) {
-    activeLocalApiKey = config.localApiKey;
-    return activeLocalApiKey;
+  // The shared resolver supplies a permanent configured key or the documented
+  // compatibility default. A broken configuration must never rotate identity.
+  if (typeof config.localApiKey !== 'string' || !config.localApiKey.trim()) {
+    throw new Error('Local API key is not configured');
   }
-
-  const keyFilePath = path.join(config.dataDir, "local-key.json");
-  try {
-    if (fs.existsSync(keyFilePath)) {
-      const parsed = JSON.parse(fs.readFileSync(keyFilePath, "utf8"));
-      if (typeof parsed?.key === "string" && parsed.key.trim()) {
-        activeLocalApiKey = parsed.key.trim();
-        return activeLocalApiKey;
-      }
-    }
-  } catch (err) {
-    log("warn", "Failed reading existing local API key, generating new one", { error: err.message });
-  }
-
-  // Generate new 32-byte hex key
-  activeLocalApiKey = `sk-local-${randomBytes(24).toString("hex")}`;
-  try {
-    fs.mkdirSync(config.dataDir, { recursive: true });
-    fs.writeFileSync(
-      keyFilePath,
-      JSON.stringify({
-        key: activeLocalApiKey,
-        createdAt: new Date().toISOString(),
-      }, null, 2),
-      { mode: 0o600 }
-    );
-  } catch (err) {
-    log("warn", "Could not persist local API key to disk", { error: err.message });
-  }
+  activeLocalApiKey = config.localApiKey;
 
   return activeLocalApiKey;
 }

@@ -6,6 +6,15 @@ import { getLocalApiKey } from "../src/auth/local-auth.js";
 import { config } from "../src/config.js";
 import { upstreamHealth } from "../src/proxy/upstream-health.js";
 import { setRelayEnabled, getRelayStats } from "../src/proxy/relay.js";
+import { seedBridgeCatalog } from "./setup.js";
+
+async function freePort() {
+  const server = http.createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
 
 const quota429 =
   '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}';
@@ -13,6 +22,7 @@ const ipFlag403 =
   '{"type":"error","error":{"type":"FreeTierError","message":"OpenCode\'s free models aren\'t available from your current network because we\'ve detected abusive traffic from this IP address."}}';
 
 test("Upstream triage - cooldown fails fast without hitting upstream", async (t) => {
+  seedBridgeCatalog(["iceman-free", "big-pickle"]);
   let upstreamHits = 0;
   let mode = "quota";
 
@@ -32,7 +42,7 @@ test("Upstream triage - cooldown fails fast without hitting upstream", async (t)
   const originalInference = config.opencodeBridgeUrl;
   config.opencodeBridgeUrl = "http://127.0.0.1:18996/inference/v1";
 
-  const { server, port, host } = await startServer(18992);
+  const { server, port, host } = await startServer(await freePort());
   const baseUrl = `http://${host}:${port}`;
   const apiKey = getLocalApiKey();
 

@@ -1,25 +1,16 @@
 import { config } from "../config.js";
 import { log } from "../utils/logger.js";
-import { CATALOG_BOOTSTRAP, KILO_MODELS } from "./definitions.js";
-import { getCacheFilePath, loadCatalogCache, saveCatalogCache } from "./cache.js";
-import { opencodeHeaders } from "../adapters/opencode-zen.js";
-import { kiloHeaders } from "../adapters/kilo.js";
+import { loadCatalogCache, saveCatalogCache } from "./cache.js";
 
-const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+// The Bun bridge is the only source of truth for model membership. Metadata
+// catalogs, static definitions and third-party free lists are never merged in:
+// a model exists here only if `GET <bridge>/v1/models` returned it.
 const object = (value) => value && typeof value === "object" && !Array.isArray(value);
 const positive = (value) => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : null;
 const setting = (key, fallback) => positive(config[key]) ?? fallback;
 const refreshMs = () => setting("catalogRefreshMs", 300_000);
 const numeric = (value) => (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) && Number.isFinite(Number(value));
-const zero = (value) => numeric(value) && Number(value) === 0;
 const boolean = (value) => typeof value === "boolean" ? value : null;
-
-export function isTrustedCatalogBaseUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password && (!url.port || url.port === "443") && (url.hostname === "opencode.ai" || url.hostname.endsWith(".opencode.ai"));
-  } catch { return false; }
-}
 
 function protocolsFrom(model) {
   let entries = model.supported_endpoints;
@@ -36,47 +27,31 @@ function protocolsFrom(model) {
   }))];
 }
 
-function normalizeModel(id, model, source = "opencode") {
-  const price = model.cost?.text ? { input: model.cost.text.input?.price, output: model.cost.text.output?.price }
-    : model.cost ?? (model.pricing ? { input: model.pricing.prompt ?? model.pricing.input, output: model.pricing.completion ?? model.pricing.output } : null);
-  const free = price && zero(price.input) && zero(price.output) ? true : null;
+// Bridge rows are usually bare `{id, object, owned_by}`. Nothing is invented:
+// unknown capability fields stay null, and the model is free because the bridge
+// only serves its free tier. Explicit paid/deprecated rows are still refused.
+export function normalizeBridgeModel(entry) {
+  if (!object(entry) || typeof entry.id !== "string" || !entry.id.trim()) return null;
+  const id = entry.id.trim();
+  const price = entry.cost?.text
+    ? { input: entry.cost.text.input?.price, output: entry.cost.text.output?.price }
+    : entry.cost ?? (entry.pricing ? { input: entry.pricing.prompt ?? entry.pricing.input, output: entry.pricing.completion ?? entry.pricing.output } : null);
   const paid = price && ((numeric(price.input) && Number(price.input) !== 0) || (numeric(price.output) && Number(price.output) !== 0));
-  const priceProvided = model.cost?.text
-    ? own(model.cost.text, "input") || own(model.cost.text, "output")
-    : ["input", "output"].some((key) => own(model.cost ?? {}, key)) || ["prompt", "completion", "input", "output"].some((key) => own(model.pricing ?? {}, key));
-  const toolCall = boolean(model.tool_call ?? model.capabilities?.tools?.supported);
-  const status = typeof model.status === "string" ? model.status.toLowerCase() : "";
-  const excluded = ["deprecated", "retired", "removed", "disabled"].includes(status) || model.deprecated === true ? "deprecated"
-    : paid || model.paid === true || status === "paid" ? "paid"
-      : priceProvided && !free ? "unknown-pricing"
-        : toolCall === false || (model.type && model.type !== "chat") ? "unsupported" : null;
-  const input = model.modalities?.input ?? model.architecture?.input_modalities ?? model.input;
+  const status = typeof entry.status === "string" ? entry.status.toLowerCase() : "";
+  const toolCall = boolean(entry.tool_call ?? entry.capabilities?.tools?.supported);
+  const excluded = ["deprecated", "retired", "removed", "disabled"].includes(status) || entry.deprecated === true ? "deprecated"
+    : paid || entry.paid === true || status === "paid" ? "paid"
+      : toolCall === false || (entry.type && entry.type !== "chat") ? "unsupported" : null;
+  const input = entry.modalities?.input ?? entry.architecture?.input_modalities ?? entry.input;
   return {
-    id, name: typeof model.name === "string" ? model.name : id, source,
-    family: typeof model.family === "string" && model.family.trim() ? model.family.trim().toLowerCase() : null,
-    reasoning: boolean(model.reasoning ?? model.capabilities?.reasoning?.supported),
-    contextWindow: positive(model.limit?.context ?? model.context_length ?? model.contextWindow),
-    maxTokens: positive(model.limit?.output ?? model.top_provider?.max_completion_tokens ?? model.maxTokens),
-    inputLimit: positive(model.limit?.input),
+    id, name: typeof entry.name === "string" && entry.name.trim() ? entry.name : id, source: "opencode",
+    family: typeof entry.family === "string" && entry.family.trim() ? entry.family.trim().toLowerCase() : null,
+    reasoning: boolean(entry.reasoning ?? entry.capabilities?.reasoning?.supported),
+    contextWindow: positive(entry.limit?.context ?? entry.context_length ?? entry.contextWindow ?? entry.context_window),
+    maxTokens: positive(entry.limit?.output ?? entry.top_provider?.max_completion_tokens ?? entry.maxTokens ?? entry.max_tokens),
+    inputLimit: positive(entry.limit?.input),
     input: Array.isArray(input) && input.every((v) => typeof v === "string") ? [...new Set(input.map((v) => v.startsWith("image/") ? "image" : v.startsWith("audio/") ? "audio" : v.startsWith("video/") ? "video" : v === "application/pdf" ? "pdf" : v))] : null,
-    toolCall, protocols: protocolsFrom(model), free, excluded,
-  };
-}
-
-export function parseCatalogData(json) {
-  if (!object(json?.opencode) || !object(json.opencode.models)) return {};
-  const entries = Object.entries(json.opencode.models);
-  if (!entries.every(([id, model]) => id.trim() && object(model))) return {};
-  const models = entries.map(([id, model]) => normalizeModel(id, model));
-  const eligible = models.filter((m) => m.free && !m.excluded);
-  const familyGroups = new Map();
-  for (const model of eligible) if (model.family) familyGroups.set(model.family, [...(familyGroups.get(model.family) ?? []), model.id]);
-  // Endpoint destinations come exclusively from config, never from a payload.
-  return {
-    freeModels: eligible.map((m) => m.id),
-    modelFacts: Object.fromEntries(models.map((m) => [m.id.toLowerCase(), { ...m, maxOutput: m.maxTokens }])),
-    modelFamilies: Object.fromEntries([...familyGroups].filter(([, ids]) => ids.length === 1).map(([family, ids]) => [family, ids[0]])),
-    models,
+    toolCall, protocols: protocolsFrom(entry), free: !paid, excluded,
   };
 }
 
@@ -91,69 +66,22 @@ async function fetchJson(url, headers) {
   }
 }
 
-export async function fetchOpenCodeCatalogApi() {
-  const json = await fetchJson(config.opencodeCatalogApi);
-  const parsed = parseCatalogData(json);
-  return parsed.models ? parsed : null;
-}
-
-function extractCatalog(data, source = "opencode") {
-  if (!object(data) || !Array.isArray(data.data) || !data.data.every((m) => object(m) && typeof m.id === "string" && m.id.trim())) return null;
-  const models = data.data.map((m) => normalizeModel(m.id, m, source));
-  // Retain the historical Set return type for existing integrations.
-  const ids = new Set(models.map((m) => m.id));
-  Object.defineProperty(ids, "models", { value: models });
-  return ids;
-}
-
-export async function fetchOpenCodeCatalog() {
-  return extractCatalog(await fetchJson(`${config.upstreamOpenCodeCatalog.replace(/\/+$/, "")}/models`, opencodeHeaders(true)));
-}
-
 export async function fetchOpenCodeBridgeCatalog() {
-  const base = config.opencodeBridgeUrl ?? "http://127.0.0.1:20129/v1";
+  const base = config.opencodeBridgeUrl;
   if (!base) return null;
-  return extractCatalog(await fetchJson(`${base.replace(/\/+$/, "")}/models`));
-}
-
-export async function fetchKiloCatalog() {
-  return extractCatalog(await fetchJson(config.kiloModelsUrl, kiloHeaders()), "kilo");
+  const data = await fetchJson(`${base.replace(/\/+$/, "")}/models`);
+  if (!object(data) || !Array.isArray(data.data) || !data.data.every((m) => object(m) && typeof m.id === "string" && m.id.trim())) return null;
+  const models = data.data.map(normalizeBridgeModel).filter(Boolean);
+  return { models };
 }
 
 function initialState() {
-  const models = [
-    ...CATALOG_BOOTSTRAP.models.map(({ evidence, ...m }) => ({ ...m, retirementReason: m.excluded, failureSourceCount: m.lastFailureAt ? 1 : 0 })),
-    ...KILO_MODELS.map((m) => ({ ...m, free: true, toolCall: null, protocols: ["chat-completions"], advertised: false, lastSuccessAt: null, lastFailureAt: null, lastFailureKind: null })),
-  ];
-  return { version: 2, fetchedAt: CATALOG_BOOTSTRAP.fetchedAt, lastAttemptAt: 0, lastError: null, sources: {}, models, verification: Object.fromEntries(models.filter((m) => m.lastSuccessAt || m.lastFailureAt).map((m) => [m.id, {
-    lastSuccessAt: m.lastSuccessAt, lastFailureAt: m.lastFailureAt, lastFailureKind: m.lastFailureKind, lastFailureStatus: m.lastFailureStatus ?? null, failureSourceCount: m.failureSourceCount ?? 0, verifiedProtocols: m.verifiedProtocols ?? [],
-  }])) };
-}
-
-function legacyState(cache) {
-  const base = initialState();
-  const hasOpenCode = Array.isArray(cache.opencode);
-  const hasKilo = Array.isArray(cache.kilo);
-  const hasMetadata = Array.isArray(cache.catalogApi?.freeModels);
-  if (!hasOpenCode && !hasKilo && !hasMetadata) return base;
-  const ids = new Set([...(cache.opencode ?? []), ...(cache.catalogApi?.freeModels ?? [])]);
-  const known = new Map(base.models.map((m) => [m.id, m]));
-  const families = Object.entries(cache.catalogApi?.modelFamilies ?? {});
-  base.models = [...ids].flatMap((id) => {
-    const prior = known.get(id);
-    if (prior?.excluded) return [prior];
-    if (!prior && !cache.catalogApi?.freeModels?.includes(id)) return [];
-    const facts = cache.catalogApi?.modelFacts?.[id.toLowerCase()] ?? {};
-    return [{ ...(prior ?? normalizeModel(id, {})), ...facts, id, source: "opencode", free: true, advertised: true, family: families.find(([, target]) => target === id)?.[0] ?? prior?.family ?? null, maxTokens: facts.maxTokens ?? facts.maxOutput ?? prior?.maxTokens ?? null }];
-  });
-  base.models.push(...(hasKilo ? KILO_MODELS.filter((m) => cache.kilo.includes(m.id)) : KILO_MODELS).map((m) => ({ ...m, free: true, advertised: hasKilo, protocols: ["chat-completions"] })));
-  base.fetchedAt = cache.fetchedAt ?? 0;
-  return base;
+  return { version: 3, fetchedAt: 0, lastAttemptAt: 0, lastError: null, models: [], verification: {} };
 }
 
 function stateFromCache(cache) {
-  if (cache?.version === 2 && Array.isArray(cache.models)) return { ...cache, sources: cache.sources ?? {}, verification: cache.verification ?? {} };
-  return legacyState(cache ?? {});
+  if (cache?.version === 3 && Array.isArray(cache.models)) return { ...cache, verification: cache.verification ?? {} };
+  return initialState();
 }
 
 let state;
@@ -164,94 +92,46 @@ let intervalMs;
 let scheduled;
 let scheduledResolve;
 let scheduledPromise;
+// Process-local proof that the current supervisor observed a successful bridge
+// catalog fetch. A cache alone must never satisfy readiness after a restart.
+let liveAt = 0;
 
 function ensureState() {
-  const file = getCacheFilePath();
+  const file = `${config.dataDir}\u0000models`;
   if (!state || statePath !== file) {
     stopCatalogRefresh();
     statePath = file;
     state = stateFromCache(loadCatalogCache());
     inFlight = undefined;
+    liveAt = 0;
   }
   return state;
 }
 
-function sourceCount(snapshot, id) {
-  return ["metadata", "zen", "bridge"].filter((key) => snapshot.sources[key]?.models?.some((m) => m.id === id)).length;
-}
-
 function viewModel(model, snapshot, now = Date.now()) {
-  const verification = snapshot.verification?.[model.id] ?? model;
+  const verification = snapshot.verification?.[model.id] ?? {};
   const lastSuccessAt = verification.lastSuccessAt ?? null;
   const lastFailureAt = verification.lastFailureAt ?? null;
   const lastFailureKind = verification.lastFailureKind ?? null;
   const failed = lastFailureAt && verification.lastOutcome !== "success" && (!lastSuccessAt || lastFailureAt >= lastSuccessAt);
-  const recovering = failed && now - lastFailureAt >= refreshMs() && model.advertised && (lastFailureKind !== "unavailable" || sourceCount(snapshot, model.id) > (verification.failureSourceCount ?? 1));
+  const recovering = failed && now - lastFailureAt >= refreshMs();
   const verified = lastSuccessAt && now - lastSuccessAt <= setting("modelVerificationMaxAgeMs", 86_400_000) && !failed;
-  const retired = model.retirementReason || model.excluded || model.free !== true;
+  const retired = model.excluded || model.free !== true;
   const status = retired ? "retired" : failed && !recovering ? (lastFailureKind === "unavailable" ? "unavailable" : "degraded") : verified ? "verified" : "unverified";
-  const knownChat = verification.verifiedProtocols?.includes("chat-completions") || snapshot.sources.bridge?.models?.some(entry => entry.id === model.id);
   const protocols = model.protocols ?? null;
-  const routable = Boolean(["verified", "unverified", "degraded"].includes(status) && model.toolCall !== false && (!protocols || protocols.includes("chat-completions") || knownChat));
+  const routable = Boolean(!retired && ["verified", "unverified", "degraded"].includes(status) && model.toolCall !== false && (!protocols || protocols.includes("chat-completions")));
   return {
-    ...model, api: "openai-completions", status, advertised: Boolean(model.advertised),
+    ...model, name: typeof model.name === "string" && model.name.trim() ? model.name : model.id,
+    api: "openai-completions", status, advertised: Boolean(model.advertised),
     lastSuccessAt, lastFailureAt, lastFailureKind, lastFailureStatus: verification.lastFailureStatus ?? null,
     reasoning: model.reasoning ?? null, contextWindow: model.contextWindow ?? null,
-    maxTokens: model.maxTokens ?? null, input: model.input ?? null, protocols, routable,
+    maxTokens: model.maxTokens ?? null, inputLimit: model.inputLimit ?? null, input: model.input ?? null,
+    family: model.family ?? null, toolCall: model.toolCall ?? null, protocols, routable,
   };
 }
 
-export function modelsFromCache(cache) {
-  const snapshot = stateFromCache(cache);
-  return snapshot.models.map((m) => viewModel(m, snapshot)).filter((m) => m.routable);
-}
-
-function reconcile(snapshot) {
-  const prior = new Map(snapshot.models.map((m) => [m.id, m]));
-  const ids = new Set(prior.keys());
-  for (const source of Object.values(snapshot.sources)) for (const model of source.models ?? []) ids.add(model.id);
-  const models = [];
-  const fields = ["name", "family", "reasoning", "contextWindow", "maxTokens", "inputLimit", "input", "toolCall", "protocols"];
-  for (const id of ids) {
-    const old = prior.get(id);
-    const entries = ["metadata", "zen", "bridge", "kilo"].flatMap((key) => {
-      const model = snapshot.sources[key]?.models?.find((m) => m.id === id);
-      return model ? [{ key, model }] : [];
-    });
-    if (!entries.length) {
-      if (!old) continue;
-      const allAbsent = old.source === "kilo"
-        ? snapshot.sources.kilo?.models?.length === 0
-        : ["metadata", "zen", "bridge"].every((key) => {
-          const source = snapshot.sources[key];
-          return source?.models && !source.lastError && source.lastAttemptAt === snapshot.lastAttemptAt;
-        });
-      models.push({ ...old, ...(Object.keys(snapshot.sources).length ? { advertised: false } : {}), ...(allAbsent ? { retirementReason: old.retirementReason || "absent" } : {}) });
-      continue;
-    }
-    const source = entries.some((entry) => entry.key !== "kilo") ? "opencode" : "kilo";
-    const eligible = entries.some(({ model }) => model.free === true);
-    const exclusion = entries.find(({ model }) => model.excluded)?.model.excluded ?? null;
-    // An unpriced ID from /models is advertisement, not proof it is free.
-    // Known Kilo rows survive catalogs that omit cost fields.
-    if (!old && !eligible && !exclusion) continue;
-    const next = { ...old, id, source, advertised: true, free: eligible || old?.free === true, excluded: exclusion };
-    for (const field of fields) next[field] = entries.find(({ model }) => model[field] !== null && model[field] !== undefined)?.model[field] ?? null;
-    // Bare bridge/Kilo lists cannot erase known limits and capabilities. Rich
-    // metadata does replace old facts, including setting unknown values to null.
-    if (entries.every(({ key, model }) => ["bridge", "kilo"].includes(key) && !model.free && !model.excluded)) {
-      for (const field of fields) if (next[field] === null) next[field] = old?.[field] ?? null;
-      if (old?.name && next.name === id) next.name = old.name;
-    }
-    const authoritative = entries.find(({ key }) => key === (source === "kilo" ? "kilo" : "metadata"));
-    next.retirementReason = exclusion || (old?.retirementReason && old.retirementReason !== "absent" && !(authoritative?.model.free && !authoritative.model.excluded) ? old.retirementReason : null);
-    models.push(next);
-  }
-  snapshot.models = models;
-}
-
 function persist(snapshot) {
-  if (state === snapshot && statePath === getCacheFilePath()) saveCatalogCache(snapshot);
+  if (state === snapshot && statePath === `${config.dataDir}\u0000models`) saveCatalogCache(snapshot);
 }
 
 function startInterval() {
@@ -275,27 +155,19 @@ export function refreshCatalogCache() {
   scheduledResolve = undefined;
   scheduledPromise = undefined;
   snapshot.lastAttemptAt = Date.now();
-  const attemptAt = snapshot.lastAttemptAt;
-  const operation = Promise.all([
-    fetchOpenCodeCatalogApi(), fetchOpenCodeCatalog(), fetchOpenCodeBridgeCatalog(), fetchKiloCatalog(),
-  ]).then((results) => {
-    const keys = ["metadata", "zen", "bridge", "kilo"];
-    const failed = [];
-    let succeeded = false;
-    results.forEach((result, index) => {
-      const key = keys[index];
-      const prior = snapshot.sources[key] ?? {};
-      if (result !== null) {
-        succeeded = true;
-        snapshot.sources[key] = { fetchedAt: Date.now(), lastAttemptAt: attemptAt, lastError: null, models: result.models };
-      } else {
-        failed.push(key);
-        snapshot.sources[key] = { ...prior, lastAttemptAt: attemptAt, lastError: "discovery_failed" };
-      }
-    });
-    if (succeeded) snapshot.fetchedAt = Date.now();
-    snapshot.lastError = failed.length ? `Discovery failed: ${failed.join(", ")}` : null;
-    reconcile(snapshot);
+  const operation = fetchOpenCodeBridgeCatalog().then((result) => {
+    if (result) {
+      // A successful fetch replaces the whole set, including an empty one.
+      snapshot.fetchedAt = Date.now();
+      snapshot.lastError = null;
+      snapshot.models = result.models.map((model) => ({ ...model, advertised: true, free: model.free === true }));
+      liveAt = snapshot.fetchedAt;
+    } else {
+      // No bridge evidence means no routable models. Stale IDs are not offered.
+      snapshot.lastError = "Bridge catalog unavailable";
+      snapshot.models = [];
+      liveAt = 0;
+    }
     persist(snapshot);
     return snapshot;
   }).finally(() => {
@@ -312,19 +184,19 @@ export function initCatalog() {
   startInterval();
   refreshCatalogCache().catch(() => {});
   const models = getAliveCatalog();
-  log("info", `Catalog loaded with ${models.length} routable models`);
+  log("info", `Bridge catalog loaded with ${models.length} routable models`);
   return Promise.resolve(models);
 }
 
 export function getRegistrySnapshot() {
   const snapshot = ensureState();
   const now = Date.now();
-  const sourceFailures = Object.values(snapshot.sources).some((source) => source.lastError);
+  const live = liveAt > 0 && !snapshot.lastError;
   return {
     models: snapshot.models.map((m) => structuredClone(viewModel(m, snapshot, now))),
     fetchedAt: snapshot.fetchedAt ?? 0, lastAttemptAt: snapshot.lastAttemptAt ?? 0,
-    lastError: snapshot.lastError ?? null,
-    stale: !snapshot.fetchedAt || now - snapshot.fetchedAt > setting("catalogMaxAgeMs", 900_000) || sourceFailures,
+    lastError: snapshot.lastError ?? null, live,
+    stale: !live || !snapshot.fetchedAt || now - snapshot.fetchedAt > setting("catalogMaxAgeMs", 900_000),
     refreshing: Boolean(inFlight), refreshIntervalMs: refreshMs(),
   };
 }
@@ -338,15 +210,13 @@ export function findModel(modelId) {
   const catalog = getAliveCatalog();
   const direct = catalog.find((m) => m.id === modelId);
   if (direct) return direct;
-  const family = modelId.toLowerCase();
-  const matches = catalog.filter((m) => m.family?.toLowerCase() === family);
+  const matches = catalog.filter((m) => m.family?.toLowerCase() === modelId.toLowerCase());
   return matches.length === 1 ? matches[0] : null;
 }
 
 export function recordModelSuccess(id) {
   const snapshot = ensureState();
-  const model = snapshot.models.find((m) => m.id === id);
-  if (!model) return false;
+  if (!snapshot.models.some((m) => m.id === id)) return false;
   const previous = snapshot.verification[id] ?? {};
   snapshot.verification = { ...snapshot.verification, [id]: { ...previous, lastSuccessAt: Date.now(), lastOutcome: "success", verifiedProtocols: [...new Set([...(previous.verifiedProtocols ?? []), "chat-completions"])] } };
   persist(snapshot);
@@ -362,10 +232,17 @@ export function recordModelFailure(id, { status, body, kind } = {}) {
     : status === 429 ? "rate_limit" : status === 401 || status === 403 ? "auth" : status >= 500 ? "upstream" : status >= 400 ? "request" : "network";
   // Invalid caller input and account auth are not model availability evidence.
   if (["request", "auth"].includes(failureKind)) return false;
-  snapshot.verification = { ...snapshot.verification, [id]: { ...(snapshot.verification[id] ?? {}), lastFailureAt: Date.now(), lastOutcome: "failure", lastFailureStatus: Number.isInteger(status) ? status : null, lastFailureKind: failureKind, failureSourceCount: sourceCount(snapshot, id) } };
+  // A temporary inference failure never removes the ID from the bridge list;
+  // it only changes its routing status until the next success or refresh.
+  snapshot.verification = { ...snapshot.verification, [id]: { ...(snapshot.verification[id] ?? {}), lastFailureAt: Date.now(), lastOutcome: "failure", lastFailureStatus: Number.isInteger(status) ? status : null, lastFailureKind: failureKind } };
   persist(snapshot);
   scheduleCatalogRefresh();
   return true;
+}
+
+export function modelsFromCache(cache) {
+  const snapshot = stateFromCache(cache);
+  return snapshot.models.map((m) => viewModel(m, snapshot)).filter((m) => m.routable);
 }
 
 export function scheduleCatalogRefresh() {

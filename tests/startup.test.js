@@ -15,9 +15,7 @@ async function stubServer(t) {
     if (req.url === '/health') {
       return res.end(JSON.stringify({ status: 'ok', provider: 'opencode-free-bridge', version: '2.4.0', runtime: 'bun/1.4.2' }));
     }
-    // One valid but empty catalog retires every advertised model; this is
-    // different from an unreachable source, which keeps last-known-good rows.
-    if (req.url === '/metadata') return res.end(JSON.stringify({ opencode: { models: {} } }));
+    // A valid but empty bridge catalog means no model may be offered.
     if (req.url.endsWith('/models')) return res.end(JSON.stringify({ data: [] }));
     res.statusCode = 404;
     res.end('{}');
@@ -54,16 +52,13 @@ test('the server never announces readiness when the live catalog has no routable
     DATA_DIR: dataDir,
     LOCAL_API_KEY: 'index-test-key',
     OPENCODE_BRIDGE_URL: `${stub}/v1`,
-    OPENCODE_CATALOG_URL: `${stub}/metadata`,
-    UPSTREAM_OPENCODE_CATALOG: `${stub}/zen/v1`,
-    KILO_MODELS_URL: `${stub}/kilo/models`,
     CATALOG_TIMEOUT_MS: '2000',
     OPAPI_START_TIMEOUT_MS: '15000',
     DEBUG: '0',
   });
   assert.notEqual(result.code, 0, result.output);
   assert.doesNotMatch(result.output, /ready at http/);
-  assert.match(result.output, /No routable OpenCode models|Startup failed/);
+  assert.match(result.output, /No routable models were advertised by the Bun bridge|Startup failed/);
   // The listening process must not survive a failed readiness contract.
   await assert.rejects(fetch(`http://127.0.0.1:${port}/health`));
 });

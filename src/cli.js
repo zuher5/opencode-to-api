@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { lifecycleConfig, startServices, stopServices, statusServices, stopCreated } from './lifecycle.js';
 import { installBridge } from '../scripts/install-bridge.mjs';
+import { resolveRuntimeConfig } from './runtime-config.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const help = `Usage: opapi [start|status|stop|logs|verify|setup]\n  opapi                         Start in foreground (Ctrl+C stops this invocation)\n  opapi start [--json]           Start in background or reuse the owned instance\n  opapi status [--json]          Check the owned endpoint and its Bun dependency\n  opapi stop                    Stop only recorded owned processes\n  opapi logs                    Show the latest private service logs\n  opapi verify [--quick]         Run inference against the owned ready endpoint\n  opapi setup --bridge-source DIR  Install a pinned bridge from a local source\n`;
@@ -50,9 +51,10 @@ export async function main(args = process.argv.slice(2)) {
     return;
   }
   if (command === 'verify') {
+    const runtime = resolveRuntimeConfig({ env: cfg.env, cwd: cfg.root });
     const result = await statusServices(cfg);
     const url = new URL(result.url);
-    process.exitCode = await childCommand(cfg.node, [path.join(ROOT, 'src', 'verify.js'), ...options], { ...cfg.env, PORT: url.port, HOST: url.hostname.replace(/^\[|\]$/g, '') });
+    process.exitCode = await childCommand(cfg.node, [path.join(ROOT, 'src', 'verify.js'), ...options], { ...cfg.env, LOCAL_API_KEY: runtime.localApiKey, ...(runtime.configExists ? { OPAPI_CONFIG_FILE: runtime.configFile } : {}), PORT: url.port, HOST: url.hostname.replace(/^\[|\]$/g, '') });
     return;
   }
   const controller = new AbortController();
